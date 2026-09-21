@@ -878,19 +878,25 @@ function renderCalendar(monthBills) {
     if (isSel) cls += ' selected';
 
     const events = dayMap[d];
-    let dots = '';
-    // Show up to 3 dots — color by type: red=bill, green=income, yellow=savings
-    const regularBills = events.bills.filter(b => !b._isSavingsContrib).slice(0, 2);
-    const savingsBills = events.bills.filter(b => b._isSavingsContrib).slice(0, 1);
-    const billDots = regularBills.map(b => {
-      const paid = isPaid(b.id);
-      return `<div class="cal-dot bill${paid ? ' is-paid' : ''}"></div>`;
-    }).join('');
-    const savDots = savingsBills.map(() => '<div class="cal-dot savings"></div>').join('');
-    const incDots = events.incomes.slice(0, 1).map(() => '<div class="cal-dot income"></div>').join('');
-    dots = billDots + savDots + incDots;
+    // Paid state at a glance: solid dot = still owed, hollow ring = paid,
+    // green check badge = every bill that day is paid, red edge = past due.
+    const regular = events.bills.filter(b => !b._isSavingsContrib)
+      .map(b => ({ b, paid: isPaid(b.id) }))
+      .sort((x, y) => x.paid - y.paid);            // unpaid first so they're never hidden by the cap
+    const paidCount = regular.filter(r => r.paid).length;
+    const unpaidCount = regular.length - paidCount;
+    if (regular.length && unpaidCount === 0) cls += ' all-paid';
+    if (unpaidCount && isPast && !isToday) cls += ' overdue';
 
-    html += `<div class="${cls}" onclick="selectDay(${d})"><span class="cal-day">${d}</span><div class="cal-dots">${dots}</div></div>`;
+    const billDots = regular.slice(0, 3).map(r =>
+      `<div class="cal-dot bill${r.paid ? ' is-paid' : ''}"></div>`).join('');
+    const savDots = events.bills.filter(b => b._isSavingsContrib).slice(0, 1)
+      .map(() => '<div class="cal-dot savings"></div>').join('');
+    const incDots = events.incomes.slice(0, 1).map(() => '<div class="cal-dot income"></div>').join('');
+    const dots = billDots + savDots + incDots;
+    const label = regular.length ? ` aria-label="${d}: ${paidCount} of ${regular.length} bills paid"` : '';
+
+    html += `<div class="${cls}" onclick="selectDay(${d})"${label}><span class="cal-day">${d}</span><div class="cal-dots">${dots}</div></div>`;
   }
 
   document.getElementById('calGrid').innerHTML = html;

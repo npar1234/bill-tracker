@@ -770,7 +770,27 @@ body.glow-savings::after {
   z-index: 1;
 }
 .cal-dot.bill { background: #f87171; box-shadow: 0 0 6px rgba(248,113,113,.6), 0 0 2px rgba(248,113,113,.3); }
-.cal-dot.bill.is-paid { background: #f87171; opacity: .45; box-shadow: 0 0 6px rgba(248,113,113,.3); }
+/* Paid = hollow ring. Same hue so it still reads as a bill, but visibly "emptied". */
+.cal-dot.bill.is-paid { background: transparent; box-shadow: none; border: 1.5px solid rgba(248,113,113,.8); width: 6px; height: 6px; }
+/* Every bill that day is paid: green check badge in the corner + a faint green edge */
+.cal-cell.all-paid { border-color: rgba(52,211,153,.35); }
+.cal-cell.all-paid::before {
+  content: '\2713';
+  position: absolute; top: 2px; right: 4px;
+  font-size: 9px; font-weight: 800; line-height: 1;
+  color: #34d399; text-shadow: 0 0 6px rgba(52,211,153,.6);
+  z-index: 2; pointer-events: none;
+}
+.cal-cell.past.all-paid { border-color: rgba(52,211,153,.22); }
+.cal-cell.past.all-paid::before { opacity: .75; }
+/* Past due: unpaid dot pulses, cell edge goes red */
+.cal-cell.overdue { border-color: rgba(248,113,113,.45); }
+.cal-cell.overdue .cal-dot.bill:not(.is-paid) { animation: cal-overdue 1.6s ease-in-out infinite; }
+@keyframes cal-overdue {
+  0%, 100% { box-shadow: 0 0 6px rgba(248,113,113,.6), 0 0 2px rgba(248,113,113,.3); }
+  50%      { box-shadow: 0 0 10px rgba(248,113,113,1), 0 0 3px rgba(248,113,113,.6); }
+}
+@media (prefers-reduced-motion: reduce) { .cal-cell.overdue .cal-dot.bill:not(.is-paid) { animation: none; } }
 .cal-dot.income { background: #34d399; box-shadow: 0 0 6px rgba(52,211,153,.6), 0 0 2px rgba(52,211,153,.3); }
 .cal-dot.savings { background: #facc15; box-shadow: 0 0 6px rgba(250,204,21,.6), 0 0 2px rgba(250,204,21,.3); }
 
