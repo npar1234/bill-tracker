@@ -37,8 +37,8 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="manifest" href="manifest.json">
 <!-- Non-blocking stylesheet: splash is fully styled by inline CSS above -->
-<link rel="stylesheet" href="style.css?v=53" media="print" onload="this.media='all'">
-<noscript><link rel="stylesheet" href="style.css?v=53"></noscript>
+<link rel="stylesheet" href="style.css?v=54" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="style.css?v=54"></noscript>
 </head>
 <body style="background:#0f0f14">
 
@@ -151,16 +151,11 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
   <div class="zone zone-planner">
     <div class="section-header" style="padding-top:10px">
       <span class="section-title">Paycheck Planner</span>
+      <button class="pv-today" onclick="plannerGoToToday()">Today</button>
     </div>
-    <!-- Forecast summary bar -->
+    <!-- Hero: safe to spend from the current check -->
     <div id="plannerForecast" class="planner-forecast"></div>
-    <!-- Month nav for planner -->
-    <div class="month-nav planner-month-nav">
-      <button onclick="changePlannerMonth(-1)">‹</button>
-      <span class="month-label" id="plannerMonthLabel" onclick="plannerGoToToday()" title="Jump to today" style="cursor:pointer"></span>
-      <button onclick="changePlannerMonth(1)">›</button>
-    </div>
-    <!-- Paycheck periods -->
+    <!-- Paycheck timeline -->
     <div id="plannerPeriods" style="padding:0 10px 10px"></div>
   </div>
 </div>
@@ -238,6 +233,7 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
       <label class="toggle-switch"><input type="checkbox" id="bPlanner" checked><span class="toggle-track"></span></label>
     </div>
     <button class="btn-primary" id="billSaveBtn" onclick="saveBill()">Add Bill</button>
+    <button class="btn-primary hidden" id="billDupBtn" style="background:var(--surface2);color:var(--text);margin-top:8px" onclick="const _id=editBillId;closeModal('billModal');cloneBill(_id);showToast('Bill duplicated')">Duplicate This Bill</button>
     <button class="btn-danger hidden" id="billDelBtn" onclick="deleteBill()">Delete This Bill</button>
   </div>
 </div>
@@ -328,6 +324,35 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
     <div style="display:flex;gap:8px">
       <button class="btn-primary" style="background:var(--surface2);color:var(--text)" onclick="closeModal('cashModal')">Cancel</button>
       <button class="btn-primary" onclick="saveCashAnchor()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ Check amount sheet (planner) ═══ -->
+<div class="modal-overlay" id="checkSheet" onclick="if(event.target===this)closeModal('checkSheet')">
+  <div class="modal-sheet" style="padding-bottom:calc(24px + var(--safe-bottom))">
+    <div class="modal-handle"></div>
+    <div class="modal-title" id="checkSheetTitle">Check</div>
+    <p style="font-size:12px;color:var(--text3);margin-bottom:14px">Overtime, a short week, a bonus — set what actually landed on this one check. Other checks keep the usual amount.</p>
+    <div id="checkSheetFields"></div>
+    <div style="display:flex;gap:8px">
+      <button class="btn-primary" style="background:var(--surface2);color:var(--text)" onclick="saveCheckSheet(true)">Reset to usual</button>
+      <button class="btn-primary" onclick="saveCheckSheet(false)">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ Spending plan / one-off expense sheet (planner) ═══ -->
+<div class="modal-overlay" id="planItemSheet" onclick="if(event.target===this)closeModal('planItemSheet')">
+  <div class="modal-sheet" style="padding-bottom:calc(24px + var(--safe-bottom))">
+    <div class="modal-handle"></div>
+    <div class="modal-title" id="planItemTitle">Add</div>
+    <p id="planItemHint" style="font-size:12px;color:var(--text3);margin-bottom:14px"></p>
+    <div class="field"><label>What for</label><input id="planItemName" placeholder="e.g. Groceries"></div>
+    <div class="field"><label>Amount ($)</label><input id="planItemAmt" type="number" step="0.01" inputmode="decimal" placeholder="0.00" style="font-size:18px;font-weight:800"></div>
+    <div style="display:flex;gap:8px">
+      <button class="btn-primary" id="planItemDel" style="background:var(--expense-soft);color:var(--expense)" onclick="deletePlanItem()">Delete</button>
+      <button class="btn-primary" onclick="savePlanItem()">Save</button>
     </div>
   </div>
 </div>
@@ -439,6 +464,6 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
   </div>
 </div>
 <input type="file" id="importFile" accept=".json" style="display:none" onchange="importData(event)">
-<script src="app.js?v=53"></script>
+<script src="app.js?v=54"></script>
 </body>
 </html>

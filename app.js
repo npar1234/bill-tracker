@@ -49,7 +49,11 @@ function loadState() {
         p.schemaVersion = SCHEMA_VERSION;
       }
       if (!p.deletions) p.deletions = [];      // tombstones for sync merge
-      if (!p.plannerOvAt) p.plannerOvAt = {};  // per-month timestamps for planner overrides
+      if (!p.plannerOvAt) p.plannerOvAt = {};  // per-month timestamps for planner overrides (legacy)
+      if (!p.planMoves) p.planMoves = {};      // v54 planner: per-bill-occurrence check moves
+      if (!p.checkActuals) p.checkActuals = {};
+      if (!p.planBudget) p.planBudget = [];
+      if (!p.planExtras) p.planExtras = [];
       return p;
     }
   } catch(e) {}
@@ -213,8 +217,8 @@ function isPaid(billId, month, year) {
   return state.payments.some(p => p.billId === billId && p.month === m && p.year === y);
 }
 
-function togglePaid(billId) {
-  const m = state.currentMonth, y = state.currentYear;
+function togglePaid(billId, mo, yr) {
+  const m = mo ?? state.currentMonth, y = yr ?? state.currentYear;
   // Savings contrib bills auto-clear by date — no manual toggle
   if (billId && billId.startsWith('sav_')) return;
 
@@ -226,7 +230,7 @@ function togglePaid(billId) {
     showToast(`${name} marked unpaid`);
   } else {
     unmarkDeleted(payKey);
-    state.payments.push({ billId, month: m, year: y, date: new Date().toISOString().slice(0, 10), paidDate: new Date().toISOString().slice(0, 10), at: Date.now() });
+    state.payments.push({ billId, month: m, year: y, date: localDateISO(new Date()), paidDate: localDateISO(new Date()), at: Date.now() });
     haptic(15);
     showToast(`✓ ${name} paid`, { undo: () => {
       state.payments = state.payments.filter(p => !(p.billId === billId && p.month === m && p.year === y));
@@ -386,60 +390,12 @@ function daysUntil(dateStr) {
 
 // Income pay date calculation — mirrors the full app
 function getNextPayDates(income, count) {
-  const dates = [];
+  // Next `count` pay dates from the 1st of the VIEWED month (callers rely on that anchor).
+  // Delegates to payDatesBetween so every screen computes pay dates the same way.
   const n = count || 6;
-  if (!income.lastPaidDate) {
-    const day = income.payDay || 1;
-    for (let m = 0; m < (n > 3 ? n : 3); m++) {
-      dates.push(new Date(state.currentYear, state.currentMonth + m, Math.min(day, 28)));
-    }
-    return dates;
-  }
-
-  const anchor = new Date(income.lastPaidDate + 'T12:00:00');
-  const freq = income.frequency || 'monthly';
-  const viewStart = new Date(state.currentYear, state.currentMonth, 1);
-  viewStart.setHours(12, 0, 0, 0);
-
-  if (freq === 'weekly' || freq === 'biweekly') {
-    // Pure arithmetic — no Date mutation, no stepping drift
-    const cycleDays = freq === 'weekly' ? 7 : 14;
-    const msPerDay = 86400000;
-    const anchorMs = anchor.getTime();
-    const viewMs = viewStart.getTime();
-
-    // How many full cycles from anchor to viewStart
-    const diffDays = Math.floor((viewMs - anchorMs) / msPerDay);
-    // First cycle index that lands on or after viewStart
-    let cycleIdx = Math.ceil(diffDays / cycleDays);
-    // Step back one cycle to catch a date that falls at or just after the 1st
-    cycleIdx--;
-    if (new Date(anchorMs + cycleIdx * cycleDays * msPerDay) < viewStart) cycleIdx++;
-
-    for (let i = 0; i < n; i++) {
-      dates.push(new Date(anchorMs + (cycleIdx + i) * cycleDays * msPerDay));
-    }
-    return dates;
-  }
-
-  // Monthly / yearly — use Date stepping (no drift risk for these)
-  let d = new Date(anchor);
-  const step = () => {
-    if (freq === 'monthly') d.setMonth(d.getMonth() + 1);
-    else d.setFullYear(d.getFullYear() + 1);
-  };
-  const stepBack = () => {
-    if (freq === 'monthly') d.setMonth(d.getMonth() - 1);
-    else d.setFullYear(d.getFullYear() - 1);
-  };
-  // Advance to viewStart
-  for (let i = 0; i < 200 && d < viewStart; i++) step();
-  // Check one step back in case it's still in the viewed month
-  const saved = new Date(d);
-  stepBack();
-  if (d < viewStart) d = new Date(saved);
-  for (let i = 0; i < n; i++) { dates.push(new Date(d)); step(); }
-  return dates;
+  const start = new Date(state.currentYear, state.currentMonth, 1, 12);
+  const span = { weekly: 7, biweekly: 14, monthly: 31, yearly: 366 }[income.lastPaidDate ? (income.frequency || 'monthly') : 'monthly'] || 31;
+  return payDatesBetween(income, start, addDays(start, span * (n + 1))).slice(0, n);
 }
 
 // Savings contributions as pseudo-bills
@@ -594,12 +550,6 @@ function goToToday() {
   render();
 }
 
-function plannerGoToToday() {
-  const now = new Date();
-  plannerMonth = now.getMonth();
-  plannerYear = now.getFullYear();
-  render();
-}
 
 // ═══════════════════════════════════════
 //  RENDER
@@ -618,7 +568,7 @@ function autoClearAutopay() {
       if (dueDate > today) continue;
       if (isPaid(b.id, mm, yy)) continue;
       if ((state.deletions || []).some(dd => dd.k === `pay:${b.id}:${yy}-${mm}`)) continue; // user said no
-      state.payments.push({ billId: b.id, month: mm, year: yy, paidDate: dueDate.toISOString().slice(0, 10), at: Date.now(), auto: true });
+      state.payments.push({ billId: b.id, month: mm, year: yy, paidDate: localDateISO(dueDate), at: Date.now(), auto: true });
       changed = true;
     }
   });
@@ -888,8 +838,10 @@ function renderCalendar(monthBills) {
     if (regular.length && unpaidCount === 0) cls += ' all-paid';
     if (unpaidCount && isPast && !isToday) cls += ' overdue';
 
-    const billDots = regular.slice(0, 3).map(r =>
-      `<div class="cal-dot bill${r.paid ? ' is-paid' : ''}"></div>`).join('');
+    const billDots = regular.filter(r => !r.paid).slice(0, 3).map(() =>
+      `<div class="cal-dot bill"></div>`).join('');
+    if (regular.length && unpaidCount === 0) cls += ' has-check';
+    else if (paidCount) cls += ' part-paid';
     const savDots = events.bills.filter(b => b._isSavingsContrib).slice(0, 1)
       .map(() => '<div class="cal-dot savings"></div>').join('');
     const incDots = events.incomes.slice(0, 1).map(() => '<div class="cal-dot income"></div>').join('');
@@ -900,6 +852,13 @@ function renderCalendar(monthBills) {
   }
 
   document.getElementById('calGrid').innerHTML = html;
+  // One-line key so the dots are never a guessing game
+  let key = document.getElementById('calKey');
+  if (!key) {
+    key = document.createElement('div'); key.id = 'calKey'; key.className = 'cal-key';
+    document.getElementById('calGrid').after(key);
+  }
+  key.innerHTML = '<span><i class="k-owed"></i>Bill to pay</span><span><i class="k-paid">✓</i>All paid</span><span><i class="k-inc"></i>Payday</span><span><i class="k-sav"></i>Savings</span>';
 }
 
 function selectDay(d) {
@@ -935,17 +894,14 @@ function renderDayDetail(monthBills) {
   bills.forEach(b => {
     const paid = isPaid(b.id);
     const cat = catInfo(b.category);
-    const du = daysUntil(dateStr);
-    let badge = '';
-    if (paid) badge = '<span class="day-item-badge badge-paid">Paid</span>';
-    else if (du < 0) badge = `<span class="day-item-badge badge-overdue">${Math.abs(du)}d overdue</span>`;
-    else if (du <= 3) badge = `<span class="day-item-badge badge-due">${du === 0 ? 'Today' : du + 'd'}</span>`;
+    const st = billStatus(b.id, m, y, new Date(y, m, d), b._isSavingsContrib);
+    const badge = statusChip(st);
 
-    items += `<div class="day-item">
-      <button class="bill-pay-btn${paid ? ' is-paid' : ''}" onclick="event.stopPropagation();togglePaid('${b.id}')">${paid ? '✓ Paid' : 'Pay'}</button>
+    items += `<div class="day-item${paid ? ' is-paid' : ''}">
+      <button class="bill-pay-btn${paid ? ' is-paid pv-tick' : ''}" onclick="event.stopPropagation();togglePaid('${b.id}')" aria-label="${paid ? 'Paid — tap to undo' : 'Mark paid'}">${paid ? '✓' : 'Pay'}</button>
       <div class="day-icon ${paid ? 'paid-icon' : 'bill-icon'}">${b.icon || cat.icon}</div>
       <div class="day-item-info"><div class="day-item-name">${escHtml(b.name)}</div><div class="day-item-meta">${cat.label}${b.payMethod === 'autopay' ? ' · Autopay' : ''}</div></div>
-      <div><div class="day-item-amount ${paid ? 'paid' : 'expense'}">${fmt(b.amount)}</div>${badge}</div>
+      <div style="text-align:right"><div class="day-item-amount">${fmt(b.amount)}</div>${badge}</div>
     </div>`;
   });
 
@@ -969,7 +925,7 @@ function renderDayDetail(monthBills) {
 function renderUpcoming(monthBills) {
   const now = new Date();
   now.setHours(0,0,0,0);
-  const y = state.currentYear, m = state.currentMonth;
+  const y = now.getFullYear(), m = now.getMonth(); // real today — not the month the calendar is showing
 
   // Collect all events for next 30 days
   let events = [];
@@ -993,10 +949,10 @@ function renderUpcoming(monthBills) {
 
   // Incomes
   state.incomes.forEach(inc => {
-    getNextPayDates(inc, 8).forEach(dt => {
-      const du = Math.ceil((dt - now) / 86400000);
+    payDatesBetween(inc, addDays(now, -1), addDays(now, 30)).forEach(dt => {
+      const du = Math.round((dayNum(dt) - dayNum(now)));
       if (du >= -1 && du <= 30) {
-        const dateStr = dt.toISOString().slice(0,10);
+        const dateStr = localDateISO(dt);
         const received = isIncomeReceived(inc.id, dt.getMonth(), dt.getFullYear(), dt.getDate());
         events.push({ type: 'income', income: inc, date: dateStr, dt, du, received });
       }
@@ -1067,265 +1023,523 @@ function renderUpcoming(monthBills) {
   }).join('');
 }
 
-// ── Paycheck planner
-function renderPaycheckPlanner(monthBills) {
-  const y = state.currentYear, m = state.currentMonth;
-  const daysInMonth = new Date(y, m+1, 0).getDate();
-  const mo = SHORT_MONTHS[m];
-
-  const plannerBills = monthBills.filter(b => !b.excludeFromPlanner);
-  const plannerIncomes = state.incomes.filter(inc => !inc.excludeFromPlanner);
-
-  let payDates = [];
-  plannerIncomes.forEach(inc => {
-    getNextPayDates(inc, 8).forEach(dt => {
-      if (dt.getMonth() === m && dt.getFullYear() === y) {
-        payDates.push({ date: dt.getDate(), income: inc, amount: inc.amount, dt });
-      }
-    });
-  });
-  payDates.sort((a, b) => a.date - b.date);
-
-  const excludedCount = state.incomes.length - plannerIncomes.length + monthBills.length - plannerBills.length;
-
-  if (!payDates.length) {
-    document.getElementById('paycheckCount').textContent = 'No income';
-    document.getElementById('paycheckList').innerHTML = `<div class="empty-state" style="padding:20px"><div class="empty-icon">💵</div>${plannerIncomes.length === 0 && state.incomes.length > 0 ? 'All income sources excluded from planner.<br><span style="font-size:11px;color:var(--text3)">Edit an income source to include it.</span>' : 'Add income sources to see paycheck allocation'}</div>`;
-    return;
-  }
-
-  document.getElementById('paycheckCount').textContent = `${payDates.length} paycheck${payDates.length !== 1 ? 's' : ''}${excludedCount ? ' · ' + excludedCount + ' excluded' : ''}`;
-
-  // ── Step 1: Build pay periods with actual pay date boundaries
-  const periods = payDates.map((pd, i) => {
-    const periodStart = pd.date;
-    const periodEnd = i < payDates.length - 1 ? payDates[i+1].date - 1 : daysInMonth;
-    return { ...pd, periodStart, periodEnd, bills: [], movedBills: new Set(), isPrePaycheck: false };
-  });
-
-  // Bills due before first paycheck silently go into the first period
-  const firstPayDay = payDates[0].date;
-
-  // Assign all bills to periods
-  plannerBills.forEach(b => {
-    const dueDay = Math.min(b.dueDay, daysInMonth);
-    let assigned = false;
-    for (let i = 0; i < periods.length; i++) {
-      if (dueDay >= periods[i].periodStart && dueDay <= periods[i].periodEnd) {
-        periods[i].bills.push(b);
-        assigned = true;
-        break;
-      }
-    }
-    // Before first paycheck — absorb into first period
-    if (!assigned && periods.length) {
-      periods[0].bills.push(b);
-    }
-  });
-
-  periods.forEach(p => p.bills.sort((a, b) => a.dueDay - b.dueDay));
-
-  // ── Step 2: Rebalance across periods
-  const getRem = p => p.amount - p.bills.reduce((s, b) => s + b.amount, 0);
-
-  if (periods.length > 1) {
-    for (let pass = 0; pass < 20; pass++) {
-      const remainings = periods.map(getRem);
-      const pctRemaining = remainings.map((r, i) => r / periods[i].amount);
-
-      let worstIdx = 0, bestIdx = 0;
-      for (let i = 1; i < periods.length; i++) {
-        if (pctRemaining[i] < pctRemaining[worstIdx]) worstIdx = i;
-        if (pctRemaining[i] > pctRemaining[bestIdx]) bestIdx = i;
-      }
-
-      const spread = pctRemaining[bestIdx] - pctRemaining[worstIdx];
-      if (spread < 0.10) break;
-
-      const worstP = periods[worstIdx];
-      const bestP = periods[bestIdx];
-
-      let bestMove = null, bestDelta = Infinity;
-      for (const b of worstP.bills) {
-        const newWorst = remainings[worstIdx] + b.amount;
-        const newBest = remainings[bestIdx] - b.amount;
-        if (newBest < remainings[worstIdx]) continue;
-        const delta = Math.abs(newWorst - newBest);
-        if (delta < bestDelta) { bestDelta = delta; bestMove = b; }
-      }
-
-      if (!bestMove) break;
-
-      worstP.bills = worstP.bills.filter(b => b !== bestMove);
-      bestP.bills.push(bestMove);
-      bestP.bills.sort((a, b) => a.dueDay - b.dueDay);
-      bestP.movedBills.add(bestMove.id);
-    }
-  }
-
-  // ── Step 3: Render
-  document.getElementById('paycheckList').innerHTML = periods.map((p, idx) => {
-    const totalBillAmt = p.bills.reduce((s, b) => s + b.amount, 0);
-    const remaining = p.amount - totalBillAmt;
-    const remainCls = remaining < 0 ? 'negative' : remaining < p.amount * 0.15 ? 'tight' : 'ok';
-
-    let runningBal = p.amount;
-    const billRows = p.bills.map(b => {
-      const cat = catInfo(b.category);
-      const paid = isPaid(b.id);
-      const dueDay = Math.min(b.dueDay, daysInMonth);
-      const isMoved = p.movedBills.has(b.id);
-      runningBal -= b.amount;
-      const runCls = runningBal < 0 ? 'color:var(--expense)' : runningBal < p.amount * 0.15 ? 'color:var(--warn)' : 'color:var(--paid)';
-      const moveTag = isMoved ? '<span style="font-size:9px;color:#00d4ff;font-weight:700;margin-left:4px">PAY EARLY</span>' : '';
-
-      return `<div class="pc-bill-row${isMoved ? ' moved' : ''}">
-        <div class="pc-bill-icon" style="background:${cat.color}22">${b.icon || cat.icon}</div>
-        <div class="pc-bill-name">${escHtml(b.name)}${moveTag}</div>
-        <div class="pc-bill-due">Due ${mo} ${dueDay}</div>
-        <div class="pc-bill-amount${paid ? ' is-paid' : ''}">${fmt(b.amount)}</div>
-      </div>
-      <div class="pc-bill-row running-total">
-        <div class="pc-running-label">Remaining</div>
-        <div class="pc-running-amount" style="${runCls}">${fmt(runningBal)}</div>
-      </div>`;
-    }).join('');
-
-    const warningHtml = remaining < 0
-      ? `<div class="pc-warning">⚠️ Bills exceed this paycheck by ${fmt(Math.abs(remaining))}</div>`
-      : '';
-
-    const movedCount = p.movedBills.size;
-    const payDateLabel = `${mo} ${p.date}`;
-    const periodLabel = `${mo} ${p.periodStart}–${p.periodEnd}`;
-
-    return `<div class="pc-period" id="pc-${idx}">
-      <div class="pc-header" onclick="togglePaycheckPeriod(${idx})">
-        <div class="pc-check-icon">💵</div>
-        <div class="pc-header-info">
-          <div class="pc-paycheck-name">${escHtml(p.income.name)} <span style="color:var(--text3);font-weight:500;font-size:11px">— ${payDateLabel}</span></div>
-          <div class="pc-paycheck-date">${periodLabel} · ${p.bills.length} bill${p.bills.length !== 1 ? 's' : ''}${movedCount ? ' · ' + movedCount + ' rebalanced' : ''}</div>
-        </div>
-        <div class="pc-header-right">
-          <div class="pc-paycheck-amount">+${fmt(p.amount)}</div>
-          <div class="pc-remaining ${remainCls}">Left: ${fmt(remaining)}</div>
-        </div>
-        <span class="pc-chevron">▼</span>
-      </div>
-      <div class="pc-bills">
-        ${warningHtml}
-        ${p.bills.length ? billRows : '<div style="padding:12px;text-align:center;font-size:12px;color:var(--text3)">No bills this period</div>'}
-      </div>
-    </div>`;
-  }).join('');
-}
-
-function togglePaycheckPeriod(idx) {
-  const el = document.getElementById('pc-' + idx);
-  if (!el) return;
-  document.querySelectorAll('.pc-period.expanded').forEach(p => {
-    if (p !== el) p.classList.remove('expanded');
-  });
-  el.classList.toggle('expanded');
-}
-
 // ═══════════════════════════════════════
-//  PLANNER TAB
+//  PLANNER v2 — rolling paycheck timeline (v54)
+//  A check covers its payday through the day before the next payday, across
+//  month boundaries. Same-day paychecks merge into one check. Bills land in the
+//  check whose window holds their due date unless the user moved them.
+//  Storage (all sync-mergeable, newest-wins per key):
+//    state.planMoves    { "<billId>@<y>-<m>": { to: "<check ISO>"|null, at } }
+//    state.checkActuals { "<incomeId>@<ISO>": { amount: n|null, at } }
+//    state.planBudget   [{ id, name, amount, updatedAt }]          every check
+//    state.planExtras   [{ id, check: ISO, name, amount, updatedAt }] one check
 // ═══════════════════════════════════════
-let plannerMonth = new Date().getMonth();
-let plannerYear = new Date().getFullYear();
 let _plannerView = 'checks';   // 'checks' | 'forecast'
 let _forecastOpen = -1;        // expanded forecast month index
+let _plBack = 0;               // checks shown before the current one
+let _plCount = 6;              // checks shown from the current one forward
+let _plOpen = null;            // Set of expanded check ISOs (null = current check only)
+let _plannerCtx = null;        // last built plan, used by the sheets
 
-function setPlannerView(v) {
-  _plannerView = v;
-  haptic(5);
-  render();
-}
+const isoOf = d => localDateISO(d);
+const isoDate = s => new Date(s + 'T12:00:00');
+const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+const fmtMD = d => `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}`;
+const dayNum = d => Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+const fromDayNum = n => { const u = new Date(n * 86400000); return new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate(), 12); };
 
-function changePlannerMonth(delta) {
-  plannerMonth += delta;
-  if (plannerMonth > 11) { plannerMonth = 0; plannerYear++; }
-  if (plannerMonth < 0) { plannerMonth = 11; plannerYear--; }
-  render();
-}
-
-// Context handed from renderPlannerTab to the move sheet
-let _plannerCtx = null;
-
-// Move a bill from one paycheck period to another — always user-initiated, always undoable
-function moveBillToPeriod(billId, fromIdx, toIdx) {
-  // Store overrides in state so they persist
-  if (!state.plannerOverrides) state.plannerOverrides = {};
-  const key = `${plannerYear}-${plannerMonth}`;
-  if (!state.plannerOverrides[key]) state.plannerOverrides[key] = {};
-  const prev = state.plannerOverrides[key][billId]; // undefined = was in its due-date check
-  state.plannerOverrides[key][billId] = toIdx;
-  if (!state.plannerOvAt) state.plannerOvAt = {};
-  state.plannerOvAt[key] = Date.now();
-  saveState();
-  closeModal('moveBillModal');
-  render();
-  haptic(10);
-  const name = escHtml(state.bills.find(b => b.id === billId)?.name || 'Bill');
-  showToast(`${name} moved`, { undo: () => {
-    if (state.plannerOverrides?.[key]) {
-      if (prev === undefined) delete state.plannerOverrides[key][billId];
-      else state.plannerOverrides[key][billId] = prev;
+// Every pay date of one income inside [start, end]. Pure date math — does not
+// depend on which month any tab is showing (the old planner's root bug).
+function payDatesBetween(inc, start, end) {
+  const out = [];
+  const sN = dayNum(start), eN = dayNum(end);
+  if (eN < sN) return out;
+  const freq = inc.frequency || 'monthly';
+  if (!inc.lastPaidDate) {
+    // Legacy income with only a pay day: monthly on that day (capped at 28, as before)
+    for (let i = 0; ; i++) {
+      const dt = new Date(start.getFullYear(), start.getMonth() + i, Math.min(inc.payDay || 1, 28), 12);
+      if (dayNum(dt) > eN) break;
+      if (dayNum(dt) >= sN) out.push(dt);
     }
-    saveState();
-    render();
+    return out;
+  }
+  const anchor = isoDate(inc.lastPaidDate);
+  if (freq === 'weekly' || freq === 'biweekly') {
+    const cyc = freq === 'weekly' ? 7 : 14, a = dayNum(anchor);
+    for (let n = a + Math.ceil((sN - a) / cyc) * cyc; n <= eN; n += cyc) out.push(fromDayNum(n));
+    return out;
+  }
+  if (freq === 'yearly') {
+    for (let y = start.getFullYear(); y <= end.getFullYear(); y++) {
+      const dim = new Date(y, anchor.getMonth() + 1, 0).getDate();
+      const dt = new Date(y, anchor.getMonth(), Math.min(anchor.getDate(), dim), 12);
+      if (dayNum(dt) >= sN && dayNum(dt) <= eN) out.push(dt);
+    }
+    return out;
+  }
+  // Monthly on the anchor's day, clamped to short months (31st → Feb 28, not Mar 3)
+  for (let i = 0; ; i++) {
+    const y = start.getFullYear(), m = start.getMonth() + i;
+    const dim = new Date(y, m + 1, 0).getDate();
+    const dt = new Date(y, m, Math.min(anchor.getDate(), dim), 12);
+    if (dayNum(dt) > eN) break;
+    if (dayNum(dt) >= sN) out.push(dt);
+  }
+  return out;
+}
+
+// What actually lands for one income on one check (user can correct a single check)
+function checkSourceAmount(inc, iso) {
+  const a = state.checkActuals?.[`${inc.id}@${iso}`];
+  return a && a.amount != null ? a.amount : inc.amount;
+}
+
+// Bill + savings-deposit occurrences due inside [start, end]
+function planOccurrences(start, end) {
+  const out = [];
+  const today = new Date(); today.setHours(12, 0, 0, 0);
+  const sN = dayNum(start), eN = dayNum(end);
+  for (let i = 0; ; i++) {
+    const first = new Date(start.getFullYear(), start.getMonth() + i, 1, 12);
+    if (dayNum(first) > eN) break;
+    const yy = first.getFullYear(), mm = first.getMonth(), dim = new Date(yy, mm + 1, 0).getDate();
+    state.bills.forEach(b => {
+      if (b.excludeFromPlanner || !isDueThisMonth(b, mm, yy)) return;
+      const dt = new Date(yy, mm, Math.min(b.dueDay, dim), 12);
+      if (dayNum(dt) < sN || dayNum(dt) > eN) return;
+      const cat = catInfo(b.category);
+      out.push({ key: `${b.id}@${yy}-${mm}`, id: b.id, bill: b, name: b.name, amount: b.amount,
+        date: dt, m: mm, y: yy, icon: b.icon || cat.icon, color: cat.color, autopay: b.payMethod === 'autopay' });
+    });
+  }
+  (state.savingsAccounts || []).filter(a => a.contrib > 0).forEach(a => {
+    const freq = a.contribFreq || 'monthly';
+    let dates;
+    if (freq === 'monthly') {
+      dates = payDatesBetween({ frequency: 'monthly', lastPaidDate: `2000-01-${String(Math.min(a.contribDay || 1, 28)).padStart(2, '0')}` }, start, end);
+      // contribDay can be 29-31: clamp per month like bills do
+      if ((a.contribDay || 1) > 28) dates = dates.map(d => new Date(d.getFullYear(), d.getMonth(), Math.min(a.contribDay, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()), 12));
+    } else {
+      const anchorIso = a.contribStart || isoOf(new Date());
+      dates = payDatesBetween({ frequency: freq, lastPaidDate: anchorIso }, start, end)
+        .filter(d => dayNum(d) >= dayNum(isoDate(anchorIso)));
+    }
+    dates.forEach(dt => out.push({ key: `sav:${a.id}@${isoOf(dt)}`, id: 'sav_' + a.id, savings: true,
+      name: a.name + ' deposit', amount: a.contrib, date: dt, m: dt.getMonth(), y: dt.getFullYear(),
+      icon: '💰', color: '#10b981', autopay: true }));
+  });
+  return out;
+}
+
+// ONE definition of paid / overdue / due used by every screen (v54)
+function billStatus(id, m, y, dueDate, isSavings) {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const due = new Date(dueDate); due.setHours(0, 0, 0, 0);
+  const du = Math.round((due - today) / 86400000);
+  if (isSavings) {
+    const done = du <= 0;
+    return { paid: done, auto: true, du, overdue: false, paidAmt: null,
+      text: done ? 'Deposited' : `Auto ${fmtMD(due)}`, cls: done ? 'st-paid' : 'st-auto' };
+  }
+  const rec = state.payments.find(p => p.billId === id && p.month === m && p.year === y);
+  if (rec) {
+    const pd = rec.paidDate ? isoDate(rec.paidDate) : null;
+    return { paid: true, auto: !!rec.auto, du, overdue: false, paidAmt: rec.paidAmount ?? null,
+      text: rec.auto ? 'Autopaid' : pd ? `Paid ${fmtMD(pd)}` : 'Paid', cls: 'st-paid' };
+  }
+  if (du < 0) return { paid: false, du, overdue: true, text: `${-du}d overdue`, cls: 'st-overdue' };
+  if (du === 0) return { paid: false, du, overdue: false, text: 'Due today', cls: 'st-soon' };
+  if (du === 1) return { paid: false, du, overdue: false, text: 'Due tomorrow', cls: 'st-soon' };
+  return { paid: false, du, overdue: false, text: `Due ${fmtMD(due)}`, cls: du <= 3 ? 'st-soon' : 'st-due' };
+}
+function statusChip(st) { return `<span class="st-chip ${st.cls}">${st.paid ? '✓ ' : ''}${st.text}</span>`; }
+
+// Build the whole timeline: checks, their windows, bills, plan lines, money math
+function buildPlan() {
+  const today = new Date(); today.setHours(12, 0, 0, 0);
+  const incs = state.incomes.filter(i => !i.excludeFromPlanner);
+  const rangeStart = addDays(today, -150), rangeEnd = addDays(today, 400);
+  const byIso = {};
+  incs.forEach(inc => payDatesBetween(inc, rangeStart, rangeEnd).forEach(dt => {
+    const iso = isoOf(dt);
+    (byIso[iso] = byIso[iso] || { iso, date: dt, sources: [] }).sources.push({ inc, usual: inc.amount, amount: checkSourceAmount(inc, iso) });
+  }));
+  const checks = Object.values(byIso).sort((a, b) => a.date - b.date);
+  if (!checks.length) return { checks, cur: -1, incs };
+
+  checks.forEach((c, i) => {
+    c.idx = i;
+    c.end = i < checks.length - 1 ? addDays(checks[i + 1].date, -1) : addDays(c.date, 13);
+    c.next = checks[i + 1] || null;
+    c.amount = c.sources.reduce((s, x) => s + x.amount, 0);
+    c.adjusted = c.sources.some(x => x.amount !== x.usual);
+    c.bills = []; c.extras = [];
+  });
+  // Current check = the latest payday on or before today; if none yet, the first upcoming one
+  let cur = -1;
+  checks.forEach((c, i) => { if (dayNum(c.date) <= dayNum(today)) cur = i; });
+  const hasCurrent = cur >= 0;
+  if (cur < 0) cur = 0;
+
+  // Assign bills: an explicit move wins, else the check whose window holds the due date
+  const moves = state.planMoves || {};
+  const findCheck = d => { const n = dayNum(d); return checks.find(c => n >= dayNum(c.date) && n <= dayNum(c.end)); };
+  planOccurrences(checks[0].date, checks[checks.length - 1].end).forEach(o => {
+    const mv = moves[o.key];
+    let target = mv && mv.to ? byIso[mv.to] : null;
+    if (target) o.moved = true; else target = findCheck(o.date);
+    if (!target) return;
+    o.st = billStatus(o.id, o.m, o.y, o.date, o.savings);
+    o.cost = o.st.paid && o.st.paidAmt != null ? o.st.paidAmt : o.amount; // honest: what actually left
+    o.late = dayNum(target.date) > dayNum(o.date);
+    target.bills.push(o);
+  });
+
+  const budget = state.planBudget || [];
+  const budgetTotal = budget.reduce((s, b) => s + (+b.amount || 0), 0);
+  (state.planExtras || []).forEach(x => { if (byIso[x.check]) byIso[x.check].extras.push(x); });
+
+  checks.forEach(c => {
+    c.bills.sort((a, b) => a.date - b.date);
+    c.billTotal = c.bills.reduce((s, o) => s + o.cost, 0);
+    c.paidTotal = c.bills.filter(o => o.st.paid).reduce((s, o) => s + o.cost, 0);
+    c.owedTotal = c.billTotal - c.paidTotal;
+    c.overdue = c.bills.filter(o => o.st.overdue).length;
+    c.budgetTotal = budgetTotal;
+    c.extraTotal = c.extras.reduce((s, x) => s + (+x.amount || 0), 0);
+    c.planTotal = c.budgetTotal + c.extraTotal;
+    c.left = c.amount - c.billTotal - c.planTotal;
+    c.days = dayNum(c.end) - dayNum(c.date) + 1;
+  });
+  // Running total from the current check: what's left if every check's leftover is held
+  let run = 0;
+  checks.forEach((c, i) => { if (i >= cur) { run += c.left; c.run = run; } });
+  return { checks, cur, hasCurrent, byIso, budget, today, incs };
+}
+
+// Consent-based fix for a short check: pay one of its bills EARLY from an earlier
+// check that has room. Never proposes paying a bill after its due date.
+function planSuggestion(plan) {
+  const dismissed = JSON.parse(sessionStorage.getItem('sl_sug2_dismissed') || '{}');
+  for (let i = plan.cur; i < Math.min(plan.checks.length, plan.cur + 6); i++) {
+    const c = plan.checks[i];
+    if (c.left >= 0) continue;
+    for (let j = plan.cur; j < i; j++) {
+      const donor = plan.checks[j];
+      if (donor.left <= 0) continue;
+      const pool = c.bills.filter(o => !o.savings && !o.st.paid && !o.moved && o.amount <= donor.left && !dismissed[o.key]);
+      // Prefer the smallest single bill that closes the whole gap; else the biggest that fits
+      const closes = pool.filter(o => o.amount >= -c.left).sort((a, b) => a.amount - b.amount);
+      const cand = closes[0] || pool.sort((a, b) => b.amount - a.amount)[0];
+      if (cand) return { occ: cand, from: c, to: donor };
+    }
+  }
+  return null;
+}
+
+function setPlannerView(v) { _plannerView = v; haptic(5); render(); }
+function plannerGoToToday() { _plBack = 0; _plCount = 6; _plOpen = null; render(); }
+function plShowEarlier() { _plBack += 3; render(); }
+function plShowMore() { _plCount += 4; render(); }
+function plToggleCheck(iso) {
+  if (!_plOpen) _plOpen = new Set(_plannerCtx && _plannerCtx.checks[_plannerCtx.cur] ? [_plannerCtx.checks[_plannerCtx.cur].iso] : []);
+  _plOpen.has(iso) ? _plOpen.delete(iso) : _plOpen.add(iso);
+  haptic(5); render();
+}
+
+function setPlanMove(key, to) {
+  const f = findOcc(key);
+  const label = to ? `${escHtml(f ? f.o.name : 'Bill')} moved to the ${fmtMD(isoDate(to))} check` : 'Back on its due-date check';
+  if (!state.planMoves) state.planMoves = {};
+  const prev = state.planMoves[key];
+  state.planMoves[key] = { to, at: Date.now() };
+  saveState(); closeModal('moveBillModal'); render(); haptic(10);
+  showToast(label, { undo: () => { state.planMoves[key] = { to: prev ? prev.to : null, at: Date.now() }; saveState(); render(); } });
+}
+function dismissPlanSuggestion(key) {
+  const d = JSON.parse(sessionStorage.getItem('sl_sug2_dismissed') || '{}');
+  d[key] = true; sessionStorage.setItem('sl_sug2_dismissed', JSON.stringify(d)); render();
+}
+
+function findOcc(key) {
+  for (const c of (_plannerCtx?.checks || [])) { const o = c.bills.find(b => b.key === key); if (o) return { o, c }; }
+  return null;
+}
+
+// Mark paid/unpaid straight from the planner (the occurrence's own month)
+function planTogglePaid(key) {
+  const f = findOcc(key); if (!f || f.o.savings) return;
+  togglePaid(f.o.id, f.o.m, f.o.y);
+}
+
+// Bottom sheet: which check pays this bill
+function openMoveBillSheet(key) {
+  const f = findOcc(key); if (!f) return;
+  const { o, c } = f, plan = _plannerCtx;
+  document.getElementById('moveBillTitle').textContent = `Pay ${o.name} from…`;
+  const lo = plan.cur, hi = Math.min(plan.checks.length, plan.cur + 7); // never a check that already passed
+  const dueN = dayNum(o.date);
+  const opts = plan.checks.slice(lo, hi).filter(k => k.iso !== c.iso).map(k => {
+    const after = k.left - o.amount;
+    const tag = dayNum(k.date) > dueN ? '<span class="mv-tag late">after due date</span>'
+      : dayNum(k.end) < dueN ? '<span class="mv-tag early">pays early</span>' : '<span class="mv-tag ok">on time</span>';
+    return `<button class="move-opt" onclick="setPlanMove('${key}','${k.iso}')">
+      <span class="move-opt-name">${fmtMD(k.date)} check ${tag}<br><span class="mv-sub">${escHtml(k.sources.map(s => s.inc.name).join(' + '))}</span></span>
+      <span class="move-opt-rem ${after < 0 ? 'neg' : ''}">${fmt(after)} left after</span>
+    </button>`;
+  }).join('');
+  const reset = o.moved ? `<button class="move-opt move-opt-reset" onclick="setPlanMove('${key}',null)">↺ Back to the check its due date falls in</button>` : '';
+  document.getElementById('moveBillOptions').innerHTML =
+    `<div class="mv-note">${escHtml(o.name)} · ${fmt(o.amount)} · due ${fmtMD(o.date)}</div>` + opts + reset +
+    `<button class="btn-primary" style="background:var(--surface2);color:var(--text);margin-top:8px" onclick="closeModal('moveBillModal')">Cancel</button>`;
+  openModal('moveBillModal');
+}
+
+// Sheet: correct what actually landed on one check (overtime, short week, bonus)
+let _checkEditIso = null;
+function openCheckSheet(iso) {
+  const c = _plannerCtx?.byIso?.[iso]; if (!c) return;
+  _checkEditIso = iso;
+  document.getElementById('checkSheetTitle').textContent = `${fmtMD(c.date)} check`;
+  document.getElementById('checkSheetFields').innerHTML = c.sources.map((s, i) => `
+    <div class="field"><label>${escHtml(s.inc.name)} <span style="color:var(--text3);font-weight:500">· usually ${fmt(s.usual)}</span></label>
+    <input id="chk_${i}" type="number" step="0.01" inputmode="decimal" value="${s.amount}" style="font-size:18px;font-weight:800"></div>`).join('');
+  openModal('checkSheet');
+}
+function saveCheckSheet(reset) {
+  const c = _plannerCtx?.byIso?.[_checkEditIso]; if (!c) return;
+  if (!state.checkActuals) state.checkActuals = {};
+  c.sources.forEach((s, i) => {
+    const v = parseFloat(document.getElementById('chk_' + i)?.value);
+    const amt = reset || isNaN(v) || v === s.usual ? null : v;
+    state.checkActuals[`${s.inc.id}@${c.iso}`] = { amount: amt, at: Date.now() };
+  });
+  saveState(); closeModal('checkSheet'); render();
+  showToast(reset ? 'Check reset to usual amount' : 'Check amount saved');
+}
+
+// Sheet: spending-plan line (every check) or a one-off on one check
+let _planItemEdit = null; // { kind: 'budget'|'extra', id|null, check }
+function openPlanItemSheet(kind, id, check) {
+  _planItemEdit = { kind, id: id || null, check: check || null };
+  const list = kind === 'budget' ? (state.planBudget || []) : (state.planExtras || []);
+  const it = id ? list.find(x => x.id === id) : null;
+  document.getElementById('planItemTitle').textContent = it ? 'Edit' : kind === 'budget' ? 'Add to every check' : `Add to the ${fmtMD(isoDate(check))} check`;
+  document.getElementById('planItemHint').textContent = kind === 'budget'
+    ? 'Money you set aside from every paycheck — groceries, gas, fun money. Comes out of each check before "safe to spend".'
+    : 'A one-time expense for this check only — gifts, a repair, a trip.';
+  document.getElementById('planItemName').value = it ? it.name : '';
+  document.getElementById('planItemAmt').value = it ? it.amount : '';
+  document.getElementById('planItemDel').style.display = it ? '' : 'none';
+  openModal('planItemSheet');
+  setTimeout(() => document.getElementById(it ? 'planItemAmt' : 'planItemName').focus(), 250);
+}
+function savePlanItem() {
+  const e = _planItemEdit; if (!e) return;
+  const name = document.getElementById('planItemName').value.trim();
+  const amount = parseFloat(document.getElementById('planItemAmt').value);
+  if (!name || isNaN(amount) || amount <= 0) { showToast('Enter a name and an amount'); return; }
+  const listKey = e.kind === 'budget' ? 'planBudget' : 'planExtras';
+  if (!state[listKey]) state[listKey] = [];
+  const it = e.id ? state[listKey].find(x => x.id === e.id) : null;
+  if (it) Object.assign(it, { name, amount, updatedAt: Date.now() });
+  else {
+    const rec = { id: genId(), name, amount, updatedAt: Date.now() };
+    if (e.kind === 'extra') rec.check = e.check;
+    state[listKey].push(rec);
+  }
+  saveState(); closeModal('planItemSheet'); render(); haptic(10);
+}
+function deletePlanItem() {
+  const e = _planItemEdit; if (!e || !e.id) return;
+  const listKey = e.kind === 'budget' ? 'planBudget' : 'planExtras';
+  const prefix = e.kind === 'budget' ? 'pb:' : 'px:';
+  const removed = (state[listKey] || []).find(x => x.id === e.id);
+  state[listKey] = (state[listKey] || []).filter(x => x.id !== e.id);
+  markDeleted(prefix + e.id);
+  saveState(); closeModal('planItemSheet'); render();
+  showToast(`${escHtml(removed?.name || 'Item')} removed`, { undo: () => {
+    unmarkDeleted(prefix + e.id); removed.updatedAt = Date.now(); state[listKey].push(removed); saveState(); render();
   }});
 }
 
-// Return a bill to the check its due date puts it in
-function clearBillOverride(billId) {
-  const key = `${plannerYear}-${plannerMonth}`;
-  if (state.plannerOverrides?.[key]) delete state.plannerOverrides[key][billId];
-  if (!state.plannerOvAt) state.plannerOvAt = {};
-  state.plannerOvAt[key] = Date.now();
+// One-time: carry the old month/index overrides onto the new per-occurrence moves
+function migratePlannerOverrides() {
+  if (state.planMovesMigrated) return;
+  state.planMoves = state.planMoves || {};
+  const today = new Date();
+  Object.entries(state.plannerOverrides || {}).forEach(([k, ov]) => {
+    const [yy, mm] = k.split('-').map(Number);
+    if (new Date(yy, mm + 1, 0) < new Date(today.getFullYear(), today.getMonth(), 1)) return; // past month
+    // Old periods were the month's pay dates in date order, one per income (unmerged)
+    const days = [];
+    state.incomes.filter(i => !i.excludeFromPlanner).forEach(inc =>
+      payDatesBetween(inc, new Date(yy, mm, 1, 12), new Date(yy, mm + 1, 0, 12)).forEach(d => days.push(d)));
+    days.sort((a, b) => a - b);
+    Object.entries(ov || {}).forEach(([billId, idx]) => {
+      if (days[idx]) state.planMoves[`${billId}@${yy}-${mm}`] = { to: isoOf(days[idx]), at: Date.now() };
+    });
+  });
+  state.planMovesMigrated = true;
   saveState();
-  closeModal('moveBillModal');
-  render();
-  showToast('Returned to due-date check');
 }
 
-function clearPlannerOverrides() {
-  if (!state.plannerOverrides) return;
-  const key = `${plannerYear}-${plannerMonth}`;
-  delete state.plannerOverrides[key];
-  if (!state.plannerOvAt) state.plannerOvAt = {};
-  state.plannerOvAt[key] = Date.now();
-  saveState();
-  render();
-  showToast('All bills back on due-date checks');
+function renderPlannerTab() {
+  // Segmented view toggle: paychecks vs 12-month forecast
+  let seg = document.getElementById('plannerSeg');
+  if (!seg) {
+    seg = document.createElement('div');
+    seg.id = 'plannerSeg';
+    seg.className = 'seg-toggle';
+    document.getElementById('plannerForecast').before(seg);
+  }
+  seg.innerHTML = `
+    <button class="seg-btn${_plannerView === 'checks' ? ' active' : ''}" onclick="setPlannerView('checks')">Paychecks</button>
+    <button class="seg-btn${_plannerView === 'forecast' ? ' active' : ''}" onclick="setPlannerView('forecast')">12-Month Forecast</button>`;
+  if (_plannerView === 'forecast') { renderForecast(); return; }
+
+  migratePlannerOverrides();
+  const plan = buildPlan();
+  _plannerCtx = plan;
+  const heroEl = document.getElementById('plannerForecast');
+  const listEl = document.getElementById('plannerPeriods');
+
+  if (!plan.checks.length) {
+    heroEl.innerHTML = '';
+    listEl.innerHTML = `<div class="empty-state" style="padding:20px"><div class="empty-icon">📊</div>${plan.incs.length === 0 && state.incomes.length > 0
+      ? 'All income is excluded from the planner.<br><span style="font-size:11px;color:var(--text3)">Edit an income source to include it.</span>'
+      : 'Add your paycheck to plan what each one has to cover<br><button class="empty-cta" onclick="openIncomeModal()">＋ Add Income</button>'}</div>`;
+    return;
+  }
+
+  const c0 = plan.checks[plan.cur];
+  const today = plan.today;
+  // ── Hero: safe to spend from the current check until the next one lands
+  const daysLeft = plan.hasCurrent ? dayNum(c0.end) - dayNum(today) + 1 : c0.days;
+  const perDay = c0.left > 0 && daysLeft > 0 ? c0.left / daysLeft : 0;
+  const nextPay = c0.next ? fmtMD(c0.next.date) : fmtMD(addDays(c0.end, 1));
+  const heroCls = c0.left < 0 ? 'pl-hero-neg' : c0.amount && c0.left < c0.amount * 0.08 ? 'pl-hero-tight' : 'pl-hero-ok';
+  const daysToNext = c0.next ? dayNum(c0.next.date) - dayNum(today) : null;
+  const sug = planSuggestion(plan);
+  heroEl.innerHTML = `
+    <div class="pv-hero">
+      <div class="pv-hero-label">${plan.hasCurrent ? `Safe to spend until ${nextPay}` : `Your ${fmtMD(c0.date)} check, once it lands`}</div>
+      <div class="pv-hero-amount ${heroCls}">${fmtHero(c0.left)}</div>
+      <div class="pv-hero-sub">${c0.left > 0 && plan.hasCurrent ? `about <b>${fmt(perDay)}/day</b> for ${daysLeft} day${daysLeft === 1 ? '' : 's'}` : c0.left < 0 ? `bills and plan run ${fmt(-c0.left)} past this check` : ''}</div>
+      <div class="pv-math">
+        <span class="pv-in">${fmt(c0.amount)} in</span><span class="pv-op">−</span>
+        <span>${fmt(c0.billTotal)} bills</span>
+        ${c0.planTotal ? `<span class="pv-op">−</span><span>${fmt(c0.planTotal)} plan</span>` : ''}
+      </div>
+      ${daysToNext != null && daysToNext > 0 ? `<div class="pv-countdown">Next payday in <b>${daysToNext} day${daysToNext === 1 ? '' : 's'}</b> · ${fmtMD(c0.next.date)} · +${fmt(c0.next.amount)}</div>` : ''}
+    </div>
+    ${sug ? `<div class="pl-suggest">
+      <div class="pl-suggest-text">The <b>${fmtMD(sug.from.date)}</b> check is short <b>${fmt(-sug.from.left)}</b>. Pay <b>${escHtml(sug.occ.name)}</b> (${fmt(sug.occ.amount)}, due ${fmtMD(sug.occ.date)}) early from the ${fmtMD(sug.to.date)} check?</div>
+      <div class="pl-suggest-actions">
+        <button class="pl-suggest-yes" onclick="setPlanMove('${sug.occ.key}','${sug.to.iso}')">Pay it early</button>
+        <button class="pl-suggest-no" onclick="dismissPlanSuggestion('${sug.occ.key}')">Not now</button>
+      </div>
+    </div>` : ''}`;
+  animateAmount(heroEl.querySelector('.pv-hero-amount'), window._plHeroPrev, c0.left);
+  window._plHeroPrev = c0.left;
+
+  // ── Timeline of checks
+  const lo = Math.max(0, plan.cur - _plBack), hi = Math.min(plan.checks.length, plan.cur + _plCount);
+  const open = _plOpen || new Set([c0.iso]);
+  const cards = plan.checks.slice(lo, hi).map(c => renderCheckCard(c, plan, open.has(c.iso))).join('');
+
+  // Spending plan lines (apply to every check)
+  const budgetHtml = `<div class="pv-budget">
+    <div class="pv-budget-hd"><span>Spending plan · every check</span><button class="pv-link" onclick="openPlanItemSheet('budget')">＋ Add</button></div>
+    ${plan.budget.length ? plan.budget.map(b => `<div class="pv-budget-row" onclick="openPlanItemSheet('budget','${b.id}')"><span>${escHtml(b.name)}</span><span>${fmt(+b.amount)}</span></div>`).join('')
+      + `<div class="pv-budget-row pv-budget-total"><span>Set aside per check</span><span>${fmt(plan.budget.reduce((s, b) => s + (+b.amount || 0), 0))}</span></div>`
+      : '<div class="pv-budget-empty">Groceries, gas, fun money — add what you set aside from each paycheck so "safe to spend" is real.</div>'}
+  </div>`;
+
+  listEl.innerHTML =
+    (lo > 0 ? `<button class="pv-more" onclick="plShowEarlier()">↑ Earlier checks</button>` : '') +
+    (_plBack > 0 || _plCount > 6 ? `<button class="pv-more" onclick="plannerGoToToday()">Back to current check</button>` : '') +
+    cards +
+    (hi < plan.checks.length ? `<button class="pv-more" onclick="plShowMore()">Show later checks ↓</button>` : '') +
+    budgetHtml;
 }
 
-// Dismiss a suggested move for this session
-function dismissSuggestion(billId) {
-  const dismissed = JSON.parse(sessionStorage.getItem('sl_sug_dismissed') || '{}');
-  dismissed[`${plannerYear}-${plannerMonth}_${billId}`] = true;
-  sessionStorage.setItem('sl_sug_dismissed', JSON.stringify(dismissed));
-  render();
-}
+function renderCheckCard(c, plan, isOpen) {
+  const isCur = plan.hasCurrent && c.idx === plan.cur;
+  const isPast = c.idx < plan.cur;
+  const amt = c.amount || 1;
+  const w = v => Math.max(0, Math.min(100, (v / amt) * 100));
+  const paidW = w(c.paidTotal), owedW = Math.min(w(c.owedTotal), 100 - paidW), planW = Math.min(w(c.planTotal), 100 - paidW - owedW);
+  const leftCls = c.left < 0 ? 'neg' : c.left < c.amount * 0.08 ? 'tight' : 'ok';
+  // "Everon Paycheck + Malinda Paycheck" → "Everon + Malinda" when two land together
+  const short = n => (n.replace(/\b(pay ?check|payroll|salary|pay|check|income|deposit)\b/ig, '').replace(/\s{2,}/g, ' ').trim() || n);
+  const names = c.sources.length > 1 ? c.sources.map(s => short(s.inc.name)).join(' + ') : c.sources[0].inc.name;
+  const sameMo = c.date.getMonth() === c.end.getMonth();
+  const coverTxt = `${fmtMD(c.date)} – ${sameMo ? c.end.getDate() : fmtMD(c.end)} · ${c.days} days`;
+  const unpaid = c.bills.filter(o => !o.st.paid).length;
 
-// Bottom sheet: pick which check pays this bill
-function openMoveBillSheet(billId, curIdx) {
-  const ctx = _plannerCtx;
-  if (!ctx || !ctx.bills[billId]) return;
-  const bill = ctx.bills[billId];
-  const mo = SHORT_MONTHS[plannerMonth];
-  document.getElementById('moveBillTitle').textContent = `Pay "${ctx.bills[billId].name}" from…`;
-  const options = ctx.periods.filter(p => p.idx !== curIdx).map(p => `
-    <button class="move-opt" onclick="moveBillToPeriod('${billId}',${curIdx},${p.idx})">
-      <span class="move-opt-name">💵 ${escHtml(p.name)} — ${mo} ${p.date}</span>
-      <span class="move-opt-rem ${p.remaining < 0 ? 'neg' : ''}">${fmt(p.remaining)} left</span>
-    </button>`).join('');
-  const resetOpt = bill.overridden
-    ? `<button class="move-opt move-opt-reset" onclick="clearBillOverride('${billId}')">↺ Return to due-date check</button>` : '';
-  document.getElementById('moveBillOptions').innerHTML = options + resetOpt +
-    `<button class="btn-primary" style="background:var(--surface2);color:var(--text);margin-top:8px" onclick="closeModal('moveBillModal')">Cancel</button>`;
-  openModal('moveBillModal');
+  let note = '';
+  if (c.left < 0 && c.idx >= plan.cur) {
+    note = c.run >= 0
+      ? `<div class="pv-note warn">Short ${fmt(-c.left)} on its own — covered if you hold leftovers from earlier checks (${fmt(c.run)} still free through ${fmtMD(c.end)}).</div>`
+      : `<div class="pv-note neg">Short ${fmt(-c.left)}. Even holding every leftover you're ${fmt(-c.run)} under by ${fmtMD(c.end)} — tap a bill to move it.</div>`;
+  }
+
+  const head = `
+    <div class="pv-head" onclick="plToggleCheck('${c.iso}')">
+      <div class="pv-date"><span class="pv-mon">${SHORT_MONTHS[c.date.getMonth()]}</span><span class="pv-day">${c.date.getDate()}</span>${isCur ? '<span class="pv-dow now">NOW</span>' : `<span class="pv-dow">${DAY_NAMES[c.date.getDay()]}</span>`}</div>
+      <div class="pv-mid">
+        <div class="pv-names"><span class="pv-nm">${escHtml(names)}</span></div>
+        <div class="pv-cover">${coverTxt}</div>
+        <div class="pv-bar"><i class="b-paid" style="width:${paidW}%"></i><i class="b-owed" style="width:${owedW}%"></i><i class="b-plan" style="width:${planW}%"></i></div>
+        <div class="pv-sum">${c.bills.length ? `${c.bills.length} bill${c.bills.length === 1 ? '' : 's'} ${fmt(c.billTotal)}${unpaid && c.paidTotal ? ` · ${unpaid} to pay` : !unpaid ? ' · all paid ✓' : ''}` : 'no bills'}${c.overdue ? ` · <span class="pv-od">${c.overdue} overdue</span>` : ''}</div>
+      </div>
+      <div class="pv-right">
+        <div class="pv-amt${c.adjusted ? ' adj' : ''}">+${fmt(c.amount)}</div>
+        <div class="pv-left ${leftCls}">${fmt(c.left)} left</div>
+        <div class="pv-chev">${isOpen ? '▾' : '▸'}</div>
+      </div>
+    </div>`;
+  if (!isOpen) return `<div class="pv-card${isCur ? ' cur' : ''}${isPast ? ' past' : ''} ${leftCls}">${head}${note}</div>`;
+
+  const rows = c.bills.map(o => {
+    const sub = o.st.paid ? '' : o.moved ? (o.late ? `<span class="pv-tag late">after due date</span>` : `<span class="pv-tag">paying early</span>`) : '';
+    const autoTxt = !o.st.paid && o.autopay && !o.savings ? '<span class="pv-auto">autopay</span>' : '';
+    const btn = o.savings
+      ? `<span class="pv-check ${o.st.paid ? 'on' : 'auto'}" aria-label="${o.st.text}">${o.st.paid ? '✓' : ''}</span>`
+      : `<button class="pv-check ${o.st.paid ? 'on' : o.st.overdue ? 'od' : ''}" onclick="event.stopPropagation();planTogglePaid('${o.key}')" aria-label="${o.st.paid ? 'Paid — tap to undo' : 'Mark paid'}">${o.st.paid ? '✓' : o.st.overdue ? '!' : ''}</button>`;
+    const movable = !o.savings && !o.st.paid;
+    const paidDiff = o.st.paid && o.st.paidAmt != null && o.st.paidAmt !== o.amount ? `<div class="pv-was">billed ${fmt(o.amount)}</div>` : '';
+    return `<div class="pv-row${movable ? ' tap' : ''}${o.st.paid ? ' is-paid' : ''}${o.st.overdue ? ' is-od' : ''}"${movable ? ` onclick="openMoveBillSheet('${o.key}')"` : ''}>
+      ${btn}
+      <span class="pv-icon" style="background:${o.color}22">${o.icon}</span>
+      <span class="pv-info"><span class="pv-name">${escHtml(o.name)}</span><span class="pv-meta">${statusChip(o.st)}${autoTxt}${sub}</span></span>
+      <span class="pv-ramt">${fmt(o.cost)}${paidDiff}</span>
+      ${movable ? '<span class="pv-go">›</span>' : '<span class="pv-go"></span>'}
+    </div>`;
+  }).join('');
+
+  const extraRows = c.extras.map(x => `<div class="pv-row pv-planrow" onclick="openPlanItemSheet('extra','${x.id}','${c.iso}')">
+      <span class="pv-check plan">•</span><span class="pv-icon" style="background:rgba(59,130,246,.15)">🧾</span>
+      <span class="pv-info"><span class="pv-name">${escHtml(x.name)}</span><span class="pv-meta"><span class="st-chip st-plan">this check only</span></span></span>
+      <span class="pv-ramt">${fmt(+x.amount)}</span><span class="pv-go">›</span></div>`).join('');
+  const budgetRow = c.budgetTotal ? `<div class="pv-row pv-planrow" onclick="event.stopPropagation();document.querySelector('.pv-budget')?.scrollIntoView({behavior:'smooth'})">
+      <span class="pv-check plan">•</span><span class="pv-icon" style="background:rgba(59,130,246,.15)">🛒</span>
+      <span class="pv-info"><span class="pv-name">Spending plan</span><span class="pv-meta"><span class="st-chip st-plan">${plan.budget.map(b => escHtml(b.name)).join(', ')}</span></span></span>
+      <span class="pv-ramt">${fmt(c.budgetTotal)}</span><span class="pv-go"></span></div>` : '';
+
+  return `<div class="pv-card open${isCur ? ' cur' : ''}${isPast ? ' past' : ''} ${leftCls}">
+    ${head}
+    <div class="pv-legend"><span><i class="b-paid"></i>Paid ${fmt(c.paidTotal)}</span><span><i class="b-owed"></i>To pay ${fmt(c.owedTotal)}</span>${c.planTotal ? `<span><i class="b-plan"></i>Plan ${fmt(c.planTotal)}</span>` : ''}</div>
+    ${note}
+    <div class="pv-list">${rows || '<div class="pv-empty">No bills fall in this check</div>'}${budgetRow}${extraRows}</div>
+    <div class="pv-actions">
+      <button class="pv-link" onclick="openPlanItemSheet('extra',null,'${c.iso}')">＋ Expense for this check</button>
+      <button class="pv-link" onclick="openCheckSheet('${c.iso}')">${c.adjusted ? 'Edit amount (adjusted)' : 'Different amount?'}</button>
+    </div>
+    <div class="pv-foot ${leftCls}"><span>Left after bills${c.planTotal ? ' and plan' : ''}</span><b>${fmt(c.left)}</b></div>
+  </div>`;
 }
 
 // ── 12-month Forecast (Chronicle pattern): what's due each month, a year out
@@ -1355,9 +1569,7 @@ function computeMonthForecast(m, y) {
   // Income: bucket computed pay dates into this month
   let incTotal = 0, incCount = 0;
   state.incomes.forEach(inc => {
-    getNextPayDates(inc, 54).forEach(dt => {
-      if (dt.getMonth() === m && dt.getFullYear() === y) { incTotal += inc.amount; incCount++; }
-    });
+    payDatesBetween(inc, first, last).forEach(() => { incTotal += inc.amount; incCount++; });
   });
 
   return { bills, billTotal, savTotal, savCount, incTotal, incCount, total: billTotal + savTotal };
@@ -1365,7 +1577,6 @@ function computeMonthForecast(m, y) {
 
 function renderForecast() {
   const now = new Date();
-  document.querySelector('.planner-month-nav').style.display = 'none';
 
   let grand = 0, rows = '';
   const data = [];
@@ -1404,287 +1615,6 @@ function renderForecast() {
 
   document.getElementById('plannerPeriods').innerHTML =
     `<div class="fc-legend"><span>Month</span><span>Bills out</span><span>Net after income</span></div>` + rows;
-}
-
-function renderPlannerTab() {
-  const y = plannerYear, m = plannerMonth;
-  const daysInMonth = new Date(y, m+1, 0).getDate();
-  const mo = SHORT_MONTHS[m];
-
-  // Segmented view toggle: paycheck allocation vs 12-month forecast
-  let seg = document.getElementById('plannerSeg');
-  if (!seg) {
-    seg = document.createElement('div');
-    seg.id = 'plannerSeg';
-    seg.className = 'seg-toggle';
-    document.getElementById('plannerForecast').before(seg);
-  }
-  seg.innerHTML = `
-    <button class="seg-btn${_plannerView === 'checks' ? ' active' : ''}" onclick="setPlannerView('checks')">Paychecks</button>
-    <button class="seg-btn${_plannerView === 'forecast' ? ' active' : ''}" onclick="setPlannerView('forecast')">Forecast</button>`;
-
-  if (_plannerView === 'forecast') { renderForecast(); return; }
-  document.querySelector('.planner-month-nav').style.display = '';
-
-  document.getElementById('plannerMonthLabel').textContent = `${MONTHS[m]} ${y}`;
-
-  const plannerBills = state.bills.concat(getSavingsContribBills())
-    .filter(b => !b.excludeFromPlanner && isDueThisMonth(b, m, y));
-  const plannerIncomes = state.incomes.filter(inc => !inc.excludeFromPlanner);
-
-  // Gather paychecks for this month
-  let payDates = [];
-  plannerIncomes.forEach(inc => {
-    getNextPayDates(inc, 12).forEach(dt => {
-      if (dt.getMonth() === m && dt.getFullYear() === y) {
-        payDates.push({ date: dt.getDate(), income: inc, amount: inc.amount, dt });
-      }
-    });
-  });
-  payDates.sort((a, b) => a.date - b.date);
-
-  // Cross-month pay periods: a check late in the month must also carry the
-  // early-next-month bills due before the NEXT check lands. Likewise, bills due
-  // before this month's first check belong to LAST month's final check.
-  const nm = m === 11 ? 0 : m + 1, ny = m === 11 ? y + 1 : y;
-  const pmm = m === 0 ? 11 : m - 1, pyy = m === 0 ? y - 1 : y;
-  const payDaysIn = (mm, yy) => {
-    const sm2 = state.currentMonth, sy2 = state.currentYear;
-    state.currentMonth = mm; state.currentYear = yy; // getNextPayDates anchors on the viewed month
-    const days = [];
-    plannerIncomes.forEach(inc => getNextPayDates(inc, 12).forEach(dt => {
-      if (dt.getMonth() === mm && dt.getFullYear() === yy) days.push(dt.getDate());
-    }));
-    state.currentMonth = sm2; state.currentYear = sy2;
-    return days;
-  };
-  const nmDays = payDaysIn(nm, ny);
-  const nextMonthFirstPay = nmDays.length ? Math.min(...nmDays) : null;
-  const pmDays = payDaysIn(pmm, pyy);
-  const prevMonthLastPay = pmDays.length ? Math.max(...pmDays) : null;
-
-  // Empty state
-  if (!payDates.length) {
-    document.getElementById('plannerForecast').innerHTML = '';
-    document.getElementById('plannerPeriods').innerHTML = `<div class="empty-state" style="padding:20px"><div class="empty-icon">📊</div>${plannerIncomes.length === 0 && state.incomes.length > 0 ? 'All income excluded from planner.<br><span style="font-size:11px;color:var(--text3)">Edit an income source to include it.</span>' : 'Add income sources to plan your paychecks<br><button class="empty-cta" onclick="openIncomeModal()">＋ Add Income</button>'}</div>`;
-    return;
-  }
-
-  // Build periods
-  const periods = payDates.map((pd, i) => {
-    const periodStart = pd.date;
-    const periodEnd = i < payDates.length - 1 ? payDates[i+1].date - 1 : daysInMonth;
-    return { ...pd, periodStart, periodEnd, bills: [], movedBills: new Set() };
-  });
-
-  // The month's final check stretches into next month, up to the day before its first check
-  const lastP = periods[periods.length - 1];
-  if (nextMonthFirstPay && nextMonthFirstPay > 1) lastP.spillEnd = nextMonthFirstPay - 1;
-
-  // Get overrides for this month
-  const overrideKey = `${y}-${m}`;
-  const overrides = (state.plannerOverrides && state.plannerOverrides[overrideKey]) || {};
-  const hasOverrides = Object.keys(overrides).length > 0;
-
-  // Assign bills to periods (respecting overrides). Bills due before the first
-  // check are covered by last month's final paycheck — don't double-plan them.
-  const firstPayDay = periods[0].periodStart;
-  const preFirst = [];
-  plannerBills.forEach(b => {
-    if (overrides[b.id] !== undefined) {
-      const targetIdx = overrides[b.id];
-      if (targetIdx >= 0 && targetIdx < periods.length) {
-        periods[targetIdx].bills.push(b);
-        periods[targetIdx].movedBills.add(b.id);
-        return;
-      }
-    }
-    const dueDay = Math.min(b.dueDay, daysInMonth);
-    if (dueDay < firstPayDay && prevMonthLastPay) { preFirst.push(b); return; }
-    let assigned = false;
-    for (let i = 0; i < periods.length; i++) {
-      if (dueDay >= periods[i].periodStart && dueDay <= periods[i].periodEnd) {
-        periods[i].bills.push(b);
-        assigned = true;
-        break;
-      }
-    }
-    if (!assigned && periods.length) periods[0].bills.push(b);
-  });
-
-  // Borrow early-next-month bills into the final check — its true coverage window
-  if (lastP.spillEnd) {
-    const ndim = new Date(ny, nm + 1, 0).getDate();
-    const nextOverrides = (state.plannerOverrides && state.plannerOverrides[`${ny}-${nm}`]) || {};
-    state.bills.concat(getSavingsContribBills())
-      .filter(b => !b.excludeFromPlanner && isDueThisMonth(b, nm, ny))
-      .forEach(b => {
-        if (nextOverrides[b.id] !== undefined) return; // user manages it in next month's view
-        const dd = Math.min(b.dueDay, ndim);
-        if (dd <= lastP.spillEnd) lastP.bills.push({ ...b, _borrowed: true, _pMonth: nm, _pYear: ny, _pDay: dd });
-      });
-  }
-
-  // Sort by effective due date — borrowed next-month bills come after month-end ones
-  periods.forEach(p => p.bills.sort((a, b) =>
-    (a._borrowed ? a._pDay + 100 : a.dueDay) - (b._borrowed ? b._pDay + 100 : b.dueDay)));
-
-  // NO silent rebalancing — assignment is due-date rule + explicit user moves only.
-  // Per-period money math with paid-state (the "in → paid → owed → left" rollup)
-  periods.forEach(p => {
-    p.totalBills = p.bills.reduce((s, b) => s + b.amount, 0);
-    p.paidAmt = p.bills.filter(b => isPaid(b.id, b._pMonth ?? m, b._pYear ?? y))
-      .reduce((s, b) => s + (getPaidAmount(b.id, b._pMonth ?? m, b._pYear ?? y) ?? b.amount), 0);
-    p.owedAmt = p.bills.filter(b => !isPaid(b.id, b._pMonth ?? m, b._pYear ?? y)).reduce((s, b) => s + b.amount, 0);
-    p.remaining = p.amount - p.totalBills;
-  });
-
-  // Suggestion (consent-based): if a check is short, propose ONE move the user can accept or dismiss
-  let suggestion = null;
-  if (periods.length > 1) {
-    const dismissed = JSON.parse(sessionStorage.getItem('sl_sug_dismissed') || '{}');
-    const shortIdx = periods.findIndex(p => p.remaining < 0);
-    if (shortIdx >= 0) {
-      let bestIdx = -1;
-      periods.forEach((p, i) => {
-        if (i !== shortIdx && (bestIdx < 0 || p.remaining > periods[bestIdx].remaining)) bestIdx = i;
-      });
-      if (bestIdx >= 0 && periods[bestIdx].remaining > 0) {
-        // Largest unpaid, unmoved bill that fits in the healthiest check
-        const cands = periods[shortIdx].bills
-          .filter(b => overrides[b.id] === undefined && !b._borrowed && !isPaid(b.id, m, y) && !b._isSavingsContrib
-            && b.amount <= periods[bestIdx].remaining && !dismissed[`${overrideKey}_${b.id}`])
-          .sort((a, b) => b.amount - a.amount);
-        if (cands.length) suggestion = { bill: cands[0], fromIdx: shortIdx, toIdx: bestIdx };
-      }
-    }
-  }
-
-  // Context for the tap-to-move sheet
-  _plannerCtx = {
-    overrideKey,
-    periods: periods.map((p, i) => ({ idx: i, name: p.income.name, date: p.date, remaining: p.remaining })),
-    bills: Object.fromEntries(plannerBills.map(b => [b.id, { name: b.name, overridden: overrides[b.id] !== undefined }])),
-  };
-
-  // ── Compute totals — the month strip stays calendar-month honest (all bills due
-  // this month, regardless of which check pays them)
-  const totalIncome = periods.reduce((s, p) => s + p.amount, 0);
-  const totalBills = plannerBills.reduce((s, b) => s + b.amount, 0);
-  const monthLeft = totalIncome - totalBills;
-
-  // ── Hero: per-check safe-to-spend when viewing the current pay period, month rollup otherwise
-  const today = new Date();
-  const isCurMonth = today.getFullYear() === y && today.getMonth() === m;
-  const curIdx = isCurMonth
-    ? periods.findIndex(p => today.getDate() >= p.periodStart && today.getDate() <= p.periodEnd)
-    : -1;
-
-  let heroLabel, heroAmt, heroSub;
-  if (curIdx >= 0) {
-    const cp = periods[curIdx];
-    const nextP = periods[curIdx + 1];
-    heroLabel = 'Left to Spend This Check';
-    heroAmt = cp.remaining;
-    heroSub = `${escHtml(cp.income.name)} · ${mo} ${cp.date} check · ${nextP ? `until ${mo} ${nextP.date}` : cp.spillEnd ? `until ${SHORT_MONTHS[nm]} ${nextMonthFirstPay}` : `through end of ${mo}`}`;
-  } else {
-    heroLabel = `Uncommitted in ${MONTHS[m]}`;
-    heroAmt = monthLeft;
-    heroSub = 'after all planned bills';
-  }
-  const availCls = heroAmt < 0 ? 'pl-hero-neg' : heroAmt < totalIncome * 0.08 ? 'pl-hero-tight' : 'pl-hero-ok';
-
-  // Consent-based suggestion banner (replaces the old silent rebalancer)
-  let suggestHtml = '';
-  if (suggestion) {
-    const sp = periods[suggestion.fromIdx], tp = periods[suggestion.toIdx];
-    suggestHtml = `<div class="pl-suggest">
-      <div class="pl-suggest-text">⚠️ The <b>${mo} ${sp.date}</b> check is short <b>${fmt(Math.abs(sp.remaining))}</b>. Move <b>${escHtml(suggestion.bill.name)}</b> (${fmt(suggestion.bill.amount)}) to the ${mo} ${tp.date} check?</div>
-      <div class="pl-suggest-actions">
-        <button class="pl-suggest-yes" onclick="moveBillToPeriod('${suggestion.bill.id}',${suggestion.fromIdx},${suggestion.toIdx})">Move it</button>
-        <button class="pl-suggest-no" onclick="dismissSuggestion('${suggestion.bill.id}')">Dismiss</button>
-      </div>
-    </div>`;
-  }
-
-  document.getElementById('plannerForecast').innerHTML = `
-    <div class="pl-hero">
-      <div class="pl-hero-label">${heroLabel}</div>
-      <div class="pl-hero-amount ${availCls}">${fmtHero(heroAmt)}</div>
-      <div class="pl-hero-sub">${heroSub}</div>
-    </div>
-    <div class="pl-month-strip">
-      <span class="pl-hero-inc">${fmt(totalIncome)} in</span>
-      <span class="pl-hero-op">−</span>
-      <span class="pl-hero-exp">${fmt(totalBills)} bills</span>
-      <span class="pl-hero-op">=</span>
-      <span class="${monthLeft < 0 ? 'pl-hero-exp' : 'pl-hero-inc'}">${fmt(monthLeft)} this month</span>
-      ${hasOverrides ? '<button class="pl-reset-btn" onclick="clearPlannerOverrides()">↺ Reset moves</button>' : ''}
-    </div>
-    ${suggestHtml}`;
-
-  // Animate the hero amount when it changes (count-up/down)
-  animateAmount(document.querySelector('.pl-hero-amount'), window._plHeroPrev, heroAmt);
-  window._plHeroPrev = heroAmt;
-
-  // ── Paycheck cards: in → paid → owed → left, tap a bill to move it
-  // Bills due before the first check — already covered by last month's final paycheck
-  const preFirstHtml = preFirst.length
-    ? `<div class="pl-prefirst">✓ ${preFirst.length} bill${preFirst.length > 1 ? 's' : ''} due ${mo} 1–${firstPayDay - 1} (${fmt(preFirst.reduce((s, b) => s + b.amount, 0))}) covered by your ${SHORT_MONTHS[pmm]} ${prevMonthLastPay} check</div>`
-    : '';
-
-  document.getElementById('plannerPeriods').innerHTML = preFirstHtml + periods.map((p, idx) => {
-    const isCurrent = idx === curIdx;
-    const remaining = p.remaining;
-    const paidPct = p.amount > 0 ? Math.min((p.paidAmt / p.amount) * 100, 100) : 0;
-    const owedPct = p.amount > 0 ? Math.min((p.owedAmt / p.amount) * 100, 100 - paidPct) : 0;
-    const healthCls = remaining < 0 ? 'pc-health-neg' : (p.totalBills / p.amount) > 0.85 ? 'pc-health-tight' : 'pc-health-ok';
-
-    const billRows = p.bills.map(b => {
-      const cat = catInfo(b.category);
-      const bm = b._pMonth ?? m, by = b._pYear ?? y;
-      const paid = isPaid(b.id, bm, by);
-      const dueDay = b._borrowed ? b._pDay : Math.min(b.dueDay, daysInMonth);
-      const isMoved = p.movedBills.has(b.id);
-      const canMove = !b._isSavingsContrib && periods.length > 1 && !b._borrowed;
-
-      return `<div class="pl-bill${paid ? ' pl-paid' : ''}${isMoved ? ' pl-moved' : ''}${canMove ? ' pl-movable' : ''}"${canMove ? ` onclick="openMoveBillSheet('${b.id}',${idx})"` : ''}>
-        <span class="pl-bill-icon" style="background:${cat.color}22">${paid ? '✓' : (b.icon || cat.icon)}</span>
-        <span class="pl-bill-name">${escHtml(b.name)}${isMoved ? '<span class="pl-tag">moved by you</span>' : ''}${b._borrowed ? '<span class="pl-tag" style="color:var(--warn);background:var(--warn-soft)">next month</span>' : ''}</span>
-        <span class="pl-bill-due">${paid ? 'Paid' : `Due ${SHORT_MONTHS[bm]} ${dueDay}`}</span>
-        <span class="pl-bill-amt${paid ? ' pl-paid' : ''}">${fmt(b.amount)}</span>
-        ${canMove ? '<span class="pl-move-hint">›</span>' : ''}
-      </div>`;
-    }).join('');
-
-    const warningHtml = remaining < 0
-      ? `<div class="pl-card-warning">⚠️ Bills exceed this check by ${fmt(Math.abs(remaining))} — tap a bill to move it</div>` : '';
-
-    return `<div class="pl-card ${healthCls}${isCurrent ? ' pl-current' : ''}">
-      ${isCurrent ? '<div class="pl-now-badge">CURRENT CHECK</div>' : ''}
-      <div class="pl-card-top">
-        <div class="pl-card-source">
-          <div class="pl-card-name">💵 ${escHtml(p.income.name)}</div>
-          <div class="pl-card-date">${mo} ${p.date} · covers ${mo} ${p.periodStart} – ${p.spillEnd ? `${SHORT_MONTHS[nm]} ${p.spillEnd}` : `${mo} ${p.periodEnd}`}</div>
-        </div>
-        <div class="pl-card-pay">+${fmt(p.amount)}</div>
-      </div>
-      <div class="pl-card-bar">
-        <div class="pl-seg-paid" style="width:${paidPct}%"></div>
-        <div class="pl-seg-owed ${healthCls}" style="width:${owedPct}%"></div>
-      </div>
-      <div class="pl-card-bar-labels">
-        <span><span class="pl-lbl-paid">✓ ${fmt(p.paidAmt)} paid</span> · ${fmt(p.owedAmt)} to pay</span>
-        <span class="pl-lbl-left ${remaining < 0 ? 'neg' : ''}">${fmt(remaining)} left</span>
-      </div>
-      ${warningHtml}
-      ${p.bills.length ? `<div class="pl-bill-list">${billRows}</div>` : '<div class="pl-empty-bills">No bills come out of this check</div>'}
-      <div class="pl-card-footer ${healthCls}">
-        <span class="pl-footer-label">Left after all bills</span>
-        <span class="pl-footer-amount">${fmt(remaining)}</span>
-      </div>
-    </div>`;
-  }).join('');
 }
 
 // ═══════════════════════════════════════
@@ -1894,12 +1824,8 @@ function renderBillCard(b) {
   const cat = catInfo(b.category);
   const dueStr = getDueDate(b);
   const du = daysUntil(dueStr);
-  let meta = `Due ${SHORT_MONTHS[state.currentMonth]} ${b.dueDay}`;
-  const payRec = paid ? state.payments.find(p => p.billId === b.id && p.month === state.currentMonth && p.year === state.currentYear) : null;
-  if (paid) meta = payRec?.auto ? 'Paid automatically' : 'Paid';
-  else if (du < 0) meta = `${Math.abs(du)}d overdue`;
-  else if (du === 0) meta = 'Due today';
-  else if (du === 1) meta = 'Due tomorrow';
+  const st = billStatus(b.id, state.currentMonth, state.currentYear, new Date(dueStr + 'T12:00:00'), b._isSavingsContrib);
+  let meta = statusChip(st);
 
   // Variable-bill estimate (Chronicle pattern): average of recent adjusted payments
   if (!paid) {
@@ -1915,16 +1841,16 @@ function renderBillCard(b) {
 
   const isSav = b._isSavingsContrib;
   const paidAmt = paid ? getPaidAmount(b.id) : null;
-  const paidDiff = (paidAmt !== null && paidAmt !== b.amount) ? `<div style="font-size:10px;color:var(--paid);font-weight:700">paid ${fmt(paidAmt)}</div>` : '';
+  const paidDiff = (paidAmt !== null && paidAmt !== b.amount) ? `<div style="font-size:10px;color:var(--text2);font-weight:700">paid ${fmt(paidAmt)}</div>` : '';
 
   // Savings: meta shows auto status, no pay button, no actions
   if (isSav) {
-    const savMeta = paid ? '✓ Auto-deposited' : `Auto-deposits ${SHORT_MONTHS[state.currentMonth]} ${b.dueDay}`;
+    const savMeta = statusChip(st);
     return `<div class="bill-card${paid ? ' is-paid' : ''} is-savings" id="bc-${b.id}">
       <div class="bc-main">
         <div class="bc-icon" style="background:${cat.color}22">${b.icon || cat.icon}</div>
-        <div class="bc-info"><div class="bc-name${paid ? ' struck' : ''}">${escHtml(b.name)}</div><div class="bc-meta">${savMeta}</div></div>
-        <div class="bc-right"><div class="bc-amount" style="color:${paid ? 'var(--paid)' : 'var(--text)'}">${fmt(b.amount)}</div></div>
+        <div class="bc-info"><div class="bc-name">${escHtml(b.name)}</div><div class="bc-meta">${savMeta}</div></div>
+        <div class="bc-right"><div class="bc-amount">${fmt(b.amount)}</div></div>
       </div>
     </div>`;
   }
@@ -1933,16 +1859,16 @@ function renderBillCard(b) {
   const quickActions = `<div class="bc-quick">
     ${b.payUrl ? `<button class="bc-qbtn" onclick="event.stopPropagation();openPayUrl('${b.id}')" title="Pay online">🔗</button>` : ''}
     <button class="bc-qbtn" onclick="event.stopPropagation();openBillModal('${b.id}')" title="Edit">✏️</button>
-    <button class="bc-qbtn" onclick="event.stopPropagation();cloneBill('${b.id}')" title="Duplicate">📋</button>
-    <button class="bc-qbtn" onclick="event.stopPropagation();deleteBillDirect('${b.id}')" title="Delete">🗑️</button>
+    <button class="bc-qbtn bc-q-extra" onclick="event.stopPropagation();cloneBill('${b.id}')" title="Duplicate">📋</button>
+    <button class="bc-qbtn bc-q-extra" onclick="event.stopPropagation();deleteBillDirect('${b.id}')" title="Delete">🗑️</button>
   </div>`;
 
   return `<div class="bill-card${paid ? ' is-paid' : ''}" id="bc-${b.id}">
     <div class="bc-main" onclick="openPayeeHistory('${b.id}')">
-      <button class="bill-pay-btn${paid ? ' is-paid' : ''}" onclick="event.stopPropagation();togglePaid('${b.id}')">${paid ? '✓ Paid' : 'Pay'}</button>
+      <button class="bill-pay-btn${paid ? ' is-paid pv-tick' : ''}" onclick="event.stopPropagation();togglePaid('${b.id}')" aria-label="${paid ? 'Paid — tap to undo' : 'Mark paid'}">${paid ? '✓' : 'Pay'}</button>
       <div class="bc-icon" style="background:${cat.color}22">${b.icon || cat.icon}</div>
-      <div class="bc-info"><div class="bc-name${paid ? ' struck' : ''}">${escHtml(b.name)}</div><div class="bc-meta">${meta}${b.payMethod === 'autopay' ? ' · Autopay' : ''}${b.excludeFromPlanner ? ' · <span style="color:var(--text3);font-style:italic">Not in planner</span>' : ''}</div></div>
-      <div class="bc-right"><div class="bc-amount" style="color:${paid ? 'var(--paid)' : 'var(--text)'}">${fmt(b.amount)}</div>${paidDiff}</div>
+      <div class="bc-info"><div class="bc-name">${escHtml(b.name)}</div><div class="bc-meta">${meta}${b.payMethod === 'autopay' ? ' · Autopay' : ''}${b.excludeFromPlanner ? ' · <span style="color:var(--text3);font-style:italic">Not in planner</span>' : ''}</div></div>
+      <div class="bc-right"><div class="bc-amount">${fmt(b.amount)}</div>${paidDiff}</div>
       ${quickActions}
     </div>
   </div>`;
@@ -1968,8 +1894,9 @@ function renderIncomeTab() {
   }
 
   document.getElementById('incomeList').innerHTML = state.incomes.map(inc => {
-    const nextDates = getNextPayDates(inc, 1);
-    const nextStr = nextDates.length ? nextDates[0].toISOString().slice(0,10) : '';
+    const _t = new Date(); _t.setHours(12,0,0,0);
+    const nextDates = payDatesBetween(inc, _t, addDays(_t, 400));
+    const nextStr = nextDates.length ? localDateISO(nextDates[0]) : '';
     const nextLabel = nextStr ? `Next: ${SHORT_MONTHS[new Date(nextStr+'T00:00:00').getMonth()]} ${new Date(nextStr+'T00:00:00').getDate()}` : '';
 
     return `<div class="income-card" onclick="openIncomeModal('${inc.id}')" style="cursor:pointer">
@@ -2045,6 +1972,8 @@ const MODAL_SAVE = {
   savingsModal: () => saveSavingsAccount(),
   payAmtModal: () => document.getElementById('payAmtSaveBtn')?.click(),
   cashModal: () => saveCashAnchor(),
+  checkSheet: () => saveCheckSheet(false),
+  planItemSheet: () => savePlanItem(),
 };
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.target.tagName !== 'INPUT') return;
@@ -2154,6 +2083,7 @@ function openBillModal(id) {
     document.getElementById('bPlanner').checked = !bill.excludeFromPlanner;
     document.getElementById('billSaveBtn').textContent = 'Save Changes';
     document.getElementById('billDelBtn').classList.remove('hidden');
+    document.getElementById('billDupBtn').classList.remove('hidden');
   } else {
     document.getElementById('billModalTitle').textContent = 'Add Bill';
     document.getElementById('bName').value = '';
@@ -2167,6 +2097,7 @@ function openBillModal(id) {
     document.getElementById('bPlanner').checked = true;
     document.getElementById('billSaveBtn').textContent = 'Add Bill';
     document.getElementById('billDelBtn').classList.add('hidden');
+    document.getElementById('billDupBtn').classList.add('hidden');
     focusField('bName');
   }
   openModal('billModal');
@@ -2513,8 +2444,7 @@ function incomesDueOn(targetDate) {
   const s = loadState();
   const m = targetDate.getMonth(), y = targetDate.getFullYear(), d = targetDate.getDate();
   return s.incomes.filter(inc => {
-    const dates = getNextPayDates(inc, 6);
-    return dates.some(dt => dt.getMonth() === m && dt.getFullYear() === y && dt.getDate() === d);
+    return payDatesBetween(inc, targetDate, targetDate).length > 0;
   }).filter(inc => {
     // Skip received — match on exact day so a second biweekly check in the same month still notifies
     return !s.incomeReceipts.some(r => r.incomeId === inc.id && r.month === m && r.year === y && r.day === d);
@@ -2793,6 +2723,21 @@ function mergeStates(a, b) {
     m.plannerOvAt[k] = Math.max(atA[k] || 0, atB[k] || 0);
   });
 
+  // v54 planner: keyed maps newest-wins per key; lists merge by id with tombstones
+  const mergeMap = (x = {}, y = {}) => {
+    const out = {};
+    new Set([...Object.keys(x), ...Object.keys(y)]).forEach(k => {
+      const ax = x[k], by = y[k];
+      out[k] = !ax ? by : !by ? ax : ((ax.at || 0) >= (by.at || 0) ? ax : by);
+    });
+    return out;
+  };
+  m.planMoves = mergeMap(a.planMoves, b.planMoves);
+  m.checkActuals = mergeMap(a.checkActuals, b.checkActuals);
+  m.planBudget = mergeById(a.planBudget, b.planBudget, 'pb:');
+  m.planExtras = mergeById(a.planExtras, b.planExtras, 'px:');
+  m.planMovesMigrated = a.planMovesMigrated || b.planMovesMigrated;
+
   // Tombstones: union, pruned to 90 days
   const cutoff = Date.now() - 90 * 86400000;
   m.deletions = Object.entries(del).filter(([, at]) => at > cutoff).map(([k, at]) => ({ k, at }));
@@ -2979,7 +2924,7 @@ function markPaidFromNotification(ids, m, y) {
     if (!state.bills.some(b => b.id === id)) return;
     if (isPaid(id, m, y)) return;
     unmarkDeleted(`pay:${id}:${y}-${m}`);
-    state.payments.push({ billId: id, month: m, year: y, paidDate: new Date().toISOString().slice(0, 10), at: Date.now() });
+    state.payments.push({ billId: id, month: m, year: y, paidDate: localDateISO(new Date()), at: Date.now() });
     n++;
   });
   if (n) {
