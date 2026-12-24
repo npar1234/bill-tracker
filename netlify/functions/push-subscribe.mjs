@@ -33,11 +33,16 @@ export default async (req) => {
   }
 
   try {
-    const { deviceId, subscription, bills, incomes, paidKeys } = await req.json();
+    const { deviceId, subscription, notices, tz, hour, bills, incomes, paidKeys } = await req.json();
     if (!deviceId || !subscription) {
       return Response.json({ error: "missing deviceId or subscription" }, { status: 400, headers });
     }
-    // Store subscription + lightweight bill schedule
+    // v56+: the app sends finished reminders for the next 60 days, plus its time zone and hour
+    if (notices) {
+      await store.setJSON(deviceId, { subscription, notices, tz: tz || "", hour: Number(hour) || 8, updatedAt: new Date().toISOString() });
+      return Response.json({ ok: true }, { headers });
+    }
+    // Older app versions: subscription + lightweight bill schedule
     // bills: [{ id, name, amount, dueDay, frequency, startMonth, startYear, payMethod }]
     // incomes: [{ id, source, amount, payDay, frequency, lastPaidDate }]
     // paidKeys: ["billId:year-month", ...] — bills already paid, so the cron skips them

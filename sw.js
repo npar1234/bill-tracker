@@ -1,5 +1,5 @@
-const CACHE = 'simpleledger-v55';
-const ASSETS = ['./', 'index.html', 'style.css?v=55', 'app.js?v=55', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.json'];
+const CACHE = 'simpleledger-v56';
+const ASSETS = ['./', 'index.html', 'style.css?v=56', 'app.js?v=56', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.json'];
 
 self.addEventListener('install', e => {
   // Individually, so one bad url can't fail the whole precache (addAll is all-or-nothing)
@@ -16,24 +16,11 @@ self.addEventListener('activate', e => {
   self.clients.claim();
 });
 
-// Handle notification messages from main thread
-self.addEventListener('message', e => {
-  if (e.data && e.data.type === 'SHOW_NOTIFICATION') {
-    self.registration.showNotification(e.data.title, {
-      body: e.data.body,
-      tag: e.data.tag,
-      icon: 'icon-192.png',
-      badge: 'icon-192.png',
-      vibrate: [100, 50, 100],
-    });
-  }
-});
-
 // Handle server-sent push events (works even when app is fully closed)
 self.addEventListener('push', e => {
   if (!e.data) return;
   try {
-    const data = e.data.json(); // { title, body, tag, billIds?, month?, year? }
+    const data = e.data.json(); // { title, body, tag, open?, billIds?, month?, year? }
     e.waitUntil(
       self.registration.showNotification(data.title, {
         body: data.body,
@@ -41,7 +28,7 @@ self.addEventListener('push', e => {
         icon: 'icon-192.png',
         badge: 'icon-192.png',
         vibrate: [100, 50, 100],
-        data: { url: './', billIds: data.billIds, month: data.month, year: data.year },
+        data: { open: data.open, billIds: data.billIds, month: data.month, year: data.year },
         // One-gesture mark-paid straight from the notification
         actions: data.billIds ? [{ action: 'markpaid', title: '✓ Mark Paid' }] : [],
       })
@@ -71,8 +58,8 @@ self.addEventListener('notificationclick', e => {
         // App closed — pass the action through the launch URL
         return clients.openWindow(`./?markpaid=${d.billIds.join(',')}&m=${d.month}&y=${d.year}`);
       }
-      if (wins.length > 0) { wins[0].focus(); return; }
-      clients.openWindow('./');
+      if (wins.length > 0) { wins[0].postMessage({ type: 'OPEN_CHECK', iso: d.open || '' }); return wins[0].focus(); }
+      return clients.openWindow(d.open ? `./#check=${d.open}` : './');
     })
   );
 });

@@ -87,9 +87,9 @@ let _pushSyncTimer = null;
 function saveState() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    // Debounce: sync bill schedule to push server 10s after last save
+    // Debounce: refresh the reminders on the server 3s after last save
     clearTimeout(_pushSyncTimer);
-    _pushSyncTimer = setTimeout(() => { if (typeof syncBillScheduleToServer === 'function') syncBillScheduleToServer(); }, 10000);
+    _pushSyncTimer = setTimeout(() => { if (typeof syncBillScheduleToServer === 'function') syncBillScheduleToServer(); }, 3000);
     // Household sync: push merged state 3s after last change
     if (typeof queueSync === 'function') queueSync();
   } catch(e) {
@@ -2424,7 +2424,6 @@ function deleteSavingsAccount() {
 //  NOTIFICATIONS
 // ═══════════════════════════════════════
 const NOTIF_STORAGE_KEY = 'sl_notifications';
-const NOTIF_LOG_KEY = 'sl_notif_sent';
 const VAPID_PUBLIC_KEY = 'BPBX3p4IUGL2O_lIxncQ18Xo_-twzh9TWaKS1UCslzswPhhmQIOoZN_PvYwMk8US6gsPqcyswUcIECeqn2keyTI';
 
 function getNotifPrefs() {
@@ -2432,24 +2431,11 @@ function getNotifPrefs() {
     const raw = localStorage.getItem(NOTIF_STORAGE_KEY);
     if (raw) return JSON.parse(raw);
   } catch(e) {}
-  return { enabled: false, morningTime: '08:00', dayBefore: true, dayOf: true, deviceId: null };
+  return { enabled: false, morningTime: '08:00', dayBefore: true, dayOf: true, auto: true, deviceId: null };
 }
 
 function saveNotifPrefs(prefs) {
   localStorage.setItem(NOTIF_STORAGE_KEY, JSON.stringify(prefs));
-}
-
-// Track which notifications we've already sent to avoid duplicates
-function getNotifLog() {
-  try { return JSON.parse(localStorage.getItem(NOTIF_LOG_KEY) || '{}'); } catch(e) { return {}; }
-}
-function markNotifSent(key) {
-  const log = getNotifLog();
-  log[key] = Date.now();
-  // Prune entries older than 45 days
-  const cutoff = Date.now() - 45 * 86400000;
-  Object.keys(log).forEach(k => { if (log[k] < cutoff) delete log[k]; });
-  localStorage.setItem(NOTIF_LOG_KEY, JSON.stringify(log));
 }
 
 async function requestNotificationPermission() {
@@ -2459,104 +2445,67 @@ async function requestNotificationPermission() {
   return await Notification.requestPermission();
 }
 
-// Gather bills due on a specific date
-function billsDueOn(targetDate) {
-  const s = loadState();
-  const m = targetDate.getMonth(), y = targetDate.getFullYear(), d = targetDate.getDate();
-  const allBills = [...s.bills, ...getSavingsContribBills()];
-  return allBills.filter(b => {
-    if (!isDueThisMonth(b, m, y)) return false;
-    if (Math.min(b.dueDay, new Date(y, m + 1, 0).getDate()) !== d) return false; // 31st → last day
-    // Skip already paid
-    if (isPaid(b.id, m, y)) return false;
-    return true;
+// The app writes every reminder for the next 60 days, word for word, from the same plan
+// the screens use. The server only picks today's and sends it at your local hour.
+//   { "2026-12-25": { am: [notice], pm: [notice] } }   notice = { kind, title, body, open, ids?, m?, y? }
+// Rules: one kind per notice; the timing leads the title (phones cut off the end);
+// each bill on its own line with its own amount, never a combined total.
+function buildNotices(days = 60) {
+  const prefs = getNotifPrefs(), today = new Date(); today.setHours(12, 0, 0, 0);
+  const tN = dayNum(today), plan = buildPlan(), out = {};
+  const usd = n => fmt(n).replace(/\.00$/, '');
+  const checkOf = {}; plan.checks.forEach(c => c.bills.forEach(o => { checkOf[o.key] = c; }));
+  const put = (n, slot, notice) => {
+    if (n < tN || n >= tN + days) return;
+    const iso = isoOf(fromDayNum(n));
+    ((out[iso] = out[iso] || { am: [], pm: [] })[slot]).push(notice);
+  };
+  // One bill: name in the title, amount below. Several: a count, then one line each.
+  const notice = (kind, lead, list, one, foot) => {
+    const first = checkOf[list[0].key];
+    return {
+      kind, open: first ? first.iso : '',
+      title: list.length === 1 ? `${lead}: ${list[0].name}` : `${lead}: ${list.length} ${kind === 'auto' ? 'payments' : 'bills'}`,
+      body: (list.length === 1 ? [`${usd(list[0].amount)}${one ? one(list[0]) : ''}`]
+        : list.slice(0, 6).map(o => `${o.name}: ${usd(o.amount)}`).concat(list.length > 6 ? [`and ${list.length - 6} more`] : [])).concat(foot || []).join('\n'),
+    };
+  };
+  const byDay = {};
+  planOccurrences(addDays(today, -7), addDays(today, days), true).forEach(o => {
+    if (billStatus(o.id, o.m, o.y, o.date, o.savings).paid) return;
+    (byDay[dayNum(o.date)] = byDay[dayNum(o.date)] || []).push(o);
   });
-}
+  const from = o => checkOf[o.key] ? `, from your ${fmtMD(checkOf[o.key].date)} check` : '';
 
-// Gather incomes due on a specific date
-function incomesDueOn(targetDate) {
-  const s = loadState();
-  const m = targetDate.getMonth(), y = targetDate.getFullYear(), d = targetDate.getDate();
-  return s.incomes.filter(inc => {
-    return payDatesBetween(inc, targetDate, targetDate).length > 0;
-  }).filter(inc => {
-    // Skip received — match on exact day so a second biweekly check in the same month still notifies
-    return !s.incomeReceipts.some(r => r.incomeId === inc.id && r.month === m && r.year === y && r.day === d);
-  });
-}
-
-function fireNotification(title, body, tag) {
-  const log = getNotifLog();
-  if (log[tag]) return; // Already sent
-  markNotifSent(tag);
-
-  // Prefer service worker notification (works when app is backgrounded on mobile)
-  if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-    navigator.serviceWorker.controller.postMessage({
-      type: 'SHOW_NOTIFICATION',
-      title,
-      body,
-      tag,
-    });
-  } else {
-    // Fallback to Notification API directly
-    try { new Notification(title, { body, tag, icon: 'icon-192.png', badge: 'icon-192.png' }); } catch(e) {}
-  }
-}
-
-function checkAndNotify() {
-  const prefs = getNotifPrefs();
-  if (!prefs.enabled) return;
-  if (!('Notification' in window) || Notification.permission !== 'granted') return;
-
-  const today = new Date();
-  today.setHours(0,0,0,0);
-  const tomorrow = new Date(today);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-
-  const dateStr = d => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-
-  // Bills due today
-  if (prefs.dayOf) {
-    const due = billsDueOn(today);
-    if (due.length > 0) {
-      const total = due.reduce((s, b) => s + Number(b.amount), 0);
-      const names = due.length <= 3 ? due.map(b => b.name).join(', ') : `${due.length} bills`;
-      fireNotification(
-        `${names} due today`,
-        `${fmt(total)} total due`,
-        `bills-today-${dateStr(today)}`
-      );
+  for (let n = tN; n < tN + days; n++) {
+    const d = fromDayNum(n), iso = isoOf(d);
+    const mine = k => (byDay[k] || []).filter(o => !o.savings && !o.autopay);
+    const auto = k => (byDay[k] || []).filter(o => o.savings || o.autopay);
+    if (prefs.dayOf !== false) {
+      const pays = state.incomes.filter(i => payDatesBetween(i, d, d).length && !isIncomeReceived(i.id, d.getMonth(), d.getFullYear(), d.getDate()));
+      if (pays.length) {
+        const c = plan.byIso && plan.byIso[iso], cnt = c ? splitCheck(c).mine.length : 0;
+        put(n, 'am', { kind: 'payday', open: c ? iso : '', title: pays.length === 1 ? `Payday: ${pays[0].name}` : `Payday: ${pays.length} paychecks`,
+          body: (pays.length === 1 ? [usd(checkSourceAmount(pays[0], iso))] : pays.map(i => `${i.name}: ${usd(checkSourceAmount(i, iso))}`))
+            .concat(cnt ? [`${plural(cnt, 'bill')} to pay from this check. Tap to see ${cnt === 1 ? 'it' : 'them'}.`] : []).join('\n') });
+      }
+      const due = mine(n);
+      if (due.length) {
+        const act = { ids: due.map(o => o.id), m: d.getMonth(), y: d.getFullYear() };
+        put(n, 'am', { ...notice('today', 'Due today', due, from), ...act });
+        put(n, 'pm', { ...notice('unpaid', 'Not marked paid', due, () => ', due today', due.length > 1 ? ['All due today.'] : []), ...act });
+      }
+      [1, 3, 7].forEach(late => { // then it stops; the app itself keeps showing it
+        const od = mine(n - late);
+        if (od.length) put(n, 'am', notice('late' + late, 'Overdue', od, () => `, was due ${fmtMD(fromDayNum(n - late))}`, od.length > 1 ? [`Due ${fmtMD(fromDayNum(n - late))}.`] : []));
+      });
     }
-    // Income due today
-    const inc = incomesDueOn(today);
-    if (inc.length > 0) {
-      const names = inc.map(i => i.name).join(', ');
-      const total = inc.reduce((s, i) => s + Number(i.amount), 0);
-      fireNotification(
-        `${names} expected today`,
-        `${fmt(total)} incoming`,
-        `income-today-${dateStr(today)}`
-      );
-    }
+    if (prefs.dayBefore !== false && mine(n + 1).length) put(n, 'am', notice('tomorrow', 'Due tomorrow', mine(n + 1), from));
+    if (prefs.auto !== false && auto(n + 1).length) put(n, 'am', notice('auto', 'Automatic tomorrow', auto(n + 1), null, ['Nothing to pay. Just leave the money in the account.']));
   }
-
-  // Bills due tomorrow (reminder)
-  if (prefs.dayBefore) {
-    const due = billsDueOn(tomorrow);
-    if (due.length > 0) {
-      const total = due.reduce((s, b) => s + Number(b.amount), 0);
-      const names = due.length <= 3 ? due.map(b => b.name).join(', ') : `${due.length} bills`;
-      fireNotification(
-        `${names} due tomorrow`,
-        `${fmt(total)} total — heads up!`,
-        `bills-tmrw-${dateStr(tomorrow)}`
-      );
-    }
-  }
+  return out;
 }
 
-// Convert URL-safe base64 to Uint8Array (for VAPID applicationServerKey)
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - base64String.length % 4) % 4);
   const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
@@ -2581,38 +2530,33 @@ async function subscribeToPush() {
 }
 
 // Sync current bill schedule to the server so the cron job knows what to notify about
-async function syncBillScheduleToServer() {
+async function syncBillScheduleToServer(leaving) {
+  clearTimeout(_pushSyncTimer); _pushSyncTimer = null;
   const prefs = getNotifPrefs();
   if (!prefs.enabled || !prefs.deviceId) return;
-  const s = loadState();
-  // Build lightweight bill list (regular + savings pseudo-bills)
-  const savBills = getSavingsContribBills();
-  const allBills = [...s.bills, ...savBills].map(b => ({
-    id: b.id, name: b.name, amount: b.amount, dueDay: b.dueDay,
-    frequency: b.frequency || 'monthly', startMonth: b.startMonth || 0,
-    startYear: b.startYear, payMethod: b.payMethod || 'manual',
-  }));
-  // Paid markers for current + next month so the cron doesn't notify for bills already paid
-  const nowD = new Date();
-  const paidKeys = [];
-  [[nowD.getMonth(), nowD.getFullYear()],
-   [(nowD.getMonth() + 1) % 12, nowD.getMonth() === 11 ? nowD.getFullYear() + 1 : nowD.getFullYear()]].forEach(([mm, yy]) => {
-    allBills.forEach(b => { if (isPaid(b.id, mm, yy) || state.billSkips?.[`${b.id}@${yy}-${mm}`]?.skip) paidKeys.push(`${b.id}:${yy}-${mm}`); });
-  });
-  const incomes = (s.incomes || []).map(i => ({
-    // Server payload keeps the 'source' key for compat, but income objects store the name in .name
-    id: i.id, source: i.name || i.source, amount: i.amount, payDay: i.payDay,
-    frequency: i.frequency || 'monthly', lastPaidDate: i.lastPaidDate || null,
-  }));
   try {
     const sub = await subscribeToPush();
     if (!sub) return;
+    const body = JSON.stringify({
+      deviceId: prefs.deviceId, subscription: sub.toJSON(), notices: buildNotices(),
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone, hour: parseInt(prefs.morningTime) || 8,
+    });
+    // keepalive lets the update finish while the app is closing (browsers cap it at 64KB)
     await fetch('/.netlify/functions/push-subscribe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: prefs.deviceId, subscription: sub.toJSON(), bills: allBills, incomes, paidKeys }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+      keepalive: !!leaving && new Blob([body]).size < 60000,
     });
   } catch(e) { /* offline — will retry next time */ }
+}
+
+// Settings → "Show me an example": the next real reminder, exactly as it will arrive
+async function showExampleNotice() {
+  if (!('Notification' in window) || Notification.permission !== 'granted') { showToast('Turn reminders on first'); return; }
+  const all = buildNotices(), day = Object.keys(all).sort().find(k => all[k].am.length);
+  if (!day) { showToast('Nothing coming up in the next 60 days'); return; }
+  const n = all[day].am[0], reg = await navigator.serviceWorker.ready;
+  await reg.showNotification(n.title, { body: n.body, tag: 'example', icon: 'icon-192.png', data: { open: n.open } });
+  showToast(`That's the one for ${fmtMD(isoDate(day))}`);
 }
 
 // Notification settings toggle (called from UI)
@@ -2635,7 +2579,6 @@ async function toggleNotifications() {
         toggle.checked = true;
         statusEl.textContent = 'Notifications enabled';
         statusEl.style.color = 'var(--paid)';
-        checkAndNotify();
         syncBillScheduleToServer();
       } catch(e) {
         toggle.checked = false;
@@ -2671,8 +2614,12 @@ async function toggleNotifications() {
 
 function toggleNotifOption(key) {
   const prefs = getNotifPrefs();
-  prefs[key] = !prefs[key];
+  prefs[key] = prefs[key] === false;
   saveNotifPrefs(prefs);
+  syncBillScheduleToServer();
+}
+function setNotifHour(v) {
+  const prefs = getNotifPrefs(); prefs.morningTime = v; saveNotifPrefs(prefs); syncBillScheduleToServer();
 }
 
 // Hydrate the notification UI on page load
@@ -2687,6 +2634,8 @@ function initNotifUI() {
   toggle.checked = prefs.enabled;
   if (dayBefore) dayBefore.checked = prefs.dayBefore !== false;
   if (dayOf) dayOf.checked = prefs.dayOf !== false;
+  document.getElementById('notifAuto').checked = prefs.auto !== false;
+  document.getElementById('notifHour').value = prefs.morningTime || '08:00';
 
   // Show status for denied permission
   if (prefs.enabled && 'Notification' in window && Notification.permission === 'denied') {
@@ -2908,6 +2857,7 @@ render();
 // Re-render when tab becomes visible; also pull household changes made on the other phone
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { state = loadState(); snapToToday(); render(); syncNow(); }
+  else if (_pushSyncTimer) syncBillScheduleToServer(true); // pay a bill, close the app: still counts
 });
 
 // Recovery hatch — open /?nosw=1 to rip out a wedged service worker.
@@ -2943,6 +2893,7 @@ if ('serviceWorker' in navigator) {
     if (e.data?.type === 'MARK_PAID' && Array.isArray(e.data.billIds)) {
       markPaidFromNotification(e.data.billIds, e.data.month, e.data.year);
     }
+    if (e.data?.type === 'OPEN_CHECK') openFromNotice(e.data.iso);
   });
 }
 
@@ -2954,6 +2905,18 @@ if ('serviceWorker' in navigator) {
   const m = parseInt(params.get('m')), y = parseInt(params.get('y'));
   history.replaceState(null, '', location.pathname); // clean the URL
   if (ids.length && !isNaN(m) && !isNaN(y)) markPaidFromNotification(ids, m, y);
+})();
+
+// Tapping a reminder lands on the check that pays it (a #hash so launch still comes from cache)
+function openFromNotice(iso) {
+  document.querySelectorAll('.modal-overlay.show').forEach(el => el.classList.remove('show'));
+  if (iso && buildPlan().byIso?.[iso]) openCheck(iso); else switchTab('home');
+}
+(function handleNoticeLaunch() {
+  const hit = location.hash.match(/^#check=(\d{4}-\d\d-\d\d)$/);
+  if (!hit) return;
+  history.replaceState(null, '', location.pathname);
+  openFromNotice(hit[1]);
 })();
 
 function markPaidFromNotification(ids, m, y) {
@@ -3030,9 +2993,8 @@ async function renderDiagnostics() {
 initNotifUI();
 initSyncUI();
 setTimeout(() => syncNow(), 1500); // pull the household's latest shortly after load
-setTimeout(checkAndNotify, 2000); // Local check shortly after load
 setTimeout(syncBillScheduleToServer, 5000); // Sync bill schedule to push server
-setInterval(checkAndNotify, 4 * 60 * 60 * 1000); // Re-check every 4h while open
+
 
 // ═══════════════════════════════════════
 //  SWIPE-TO-PAY (Bills tab)
