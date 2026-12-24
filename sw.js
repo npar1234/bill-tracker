@@ -1,5 +1,5 @@
-const CACHE = 'simpleledger-v54';
-const ASSETS = ['./', 'index.html', 'style.css?v=54', 'app.js?v=54', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.json'];
+const CACHE = 'simpleledger-v55';
+const ASSETS = ['./', 'index.html', 'style.css?v=55', 'app.js?v=55', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.json'];
 
 self.addEventListener('install', e => {
   // Individually, so one bad url can't fail the whole precache (addAll is all-or-nothing)

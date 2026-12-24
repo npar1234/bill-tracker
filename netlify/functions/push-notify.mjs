@@ -15,7 +15,8 @@ const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY;
 
 // Determine if a bill is due on a given day-of-month in a given month
 function isBillDueOn(bill, day, month, year) {
-  if (bill.dueDay !== day) return false;
+  // Due on the 31st means the last day of shorter months
+  if (Math.min(bill.dueDay, new Date(year, month + 1, 0).getDate()) !== day) return false;
   const freq = bill.frequency || "monthly";
   if (freq === "monthly") return true;
   if (freq === "once") {

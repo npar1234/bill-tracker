@@ -37,8 +37,8 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="manifest" href="manifest.json">
 <!-- Non-blocking stylesheet: splash is fully styled by inline CSS above -->
-<link rel="stylesheet" href="style.css?v=54" media="print" onload="this.media='all'">
-<noscript><link rel="stylesheet" href="style.css?v=54"></noscript>
+<link rel="stylesheet" href="style.css?v=55" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="style.css?v=55"></noscript>
 </head>
 <body style="background:#0f0f14">
 
@@ -77,17 +77,7 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
 
 <!-- ═══ Tab: Home ═══ -->
 <div id="tab-home" class="tab-content active">
-  <div class="zone zone-summary">
-    <div class="summary-strip" id="summaryStrip"></div>
-    <div id="progressBars" style="padding:0 10px 12px"></div>
-  </div>
-  <div class="zone zone-ribbon" id="zone-ribbon">
-    <div class="section-header" style="padding-top:10px">
-      <span class="section-title">Cash Flow · 60 Days</span>
-      <button class="ribbon-anchor-btn" id="ribbonAnchorBtn" onclick="openCashModal()">Set balance</button>
-    </div>
-    <div id="cashRibbon"></div>
-  </div>
+  <div class="zone zone-now" id="homeNow"></div>
   <div class="zone zone-calendar">
     <div class="month-nav cal-month-nav">
       <button onclick="changeMonth(-1)">‹</button>
@@ -103,6 +93,15 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
       <div class="cal-grid" id="calGrid"></div>
     </div>
     <div id="dayDetail"></div>
+    <div class="summary-strip" id="summaryStrip"></div>
+    <div id="progressBars" style="padding:0 14px 12px"></div>
+  </div>
+  <div class="zone zone-ribbon" id="zone-ribbon">
+    <div class="section-header" style="padding-top:10px">
+      <span class="section-title">Cash Flow · 60 Days</span>
+      <button class="ribbon-anchor-btn" id="ribbonAnchorBtn" onclick="openCashModal()">Set balance</button>
+    </div>
+    <div id="cashRibbon"></div>
   </div>
   <div class="zone zone-upcoming" id="zone-upcoming">
     <div class="section-header collapsible" onclick="toggleSection('zone-upcoming')">
@@ -120,6 +119,12 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
       <span class="section-title">Bills</span>
       <button class="header-btn" onclick="openBillModal()" style="width:28px;height:28px;font-size:14px">＋</button>
     </div>
+    <div class="month-nav bills-nav">
+      <button onclick="changeMonth(-1)" aria-label="Previous month">‹</button>
+      <span class="month-label" id="billsMonthLabel" onclick="goToToday()" style="cursor:pointer"></span>
+      <button onclick="changeMonth(1)" aria-label="Next month">›</button>
+    </div>
+    <div class="bills-sum" id="billsSummary"></div>
     <div class="filter-tabs" id="filterTabs"></div>
     <div class="bill-list" id="billList"></div>
   </div>
@@ -150,7 +155,7 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
 <div id="tab-planner" class="tab-content">
   <div class="zone zone-planner">
     <div class="section-header" style="padding-top:10px">
-      <span class="section-title">Paycheck Planner</span>
+      <span class="section-title">Checks</span>
       <button class="pv-today" onclick="plannerGoToToday()">Today</button>
     </div>
     <!-- Hero: safe to spend from the current check -->
@@ -166,13 +171,13 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></span>
     <span class="nav-label">Home</span>
   </button>
+  <button class="nav-btn" data-tab="planner" onclick="switchTab('planner')" aria-label="Checks">
+    <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20v-6M11 20V5M17 20v-9"/><path d="M3 20h18"/></svg></span>
+    <span class="nav-label">Checks</span>
+  </button>
   <button class="nav-btn" data-tab="bills" onclick="switchTab('bills')" aria-label="Bills">
     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h12M9 12h12M9 18h12"/><path d="M3.5 5.5l1 1 2-2M3.5 11.5l1 1 2-2M3.5 17.5l1 1 2-2"/></svg></span>
     <span class="nav-label">Bills</span>
-  </button>
-  <button class="nav-btn" data-tab="planner" onclick="switchTab('planner')" aria-label="Planner">
-    <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20v-6M11 20V5M17 20v-9"/><path d="M3 20h18"/></svg></span>
-    <span class="nav-label">Planner</span>
   </button>
   <button class="nav-btn" data-tab="income" onclick="switchTab('income')" aria-label="Income">
     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.2v9.6M14.6 9.3c-.55-.75-1.5-1.2-2.6-1.2-1.5 0-2.7.9-2.7 2.05s1.15 1.75 2.7 1.95c1.7.2 2.7.85 2.7 2s-1.2 2.05-2.7 2.05c-1.1 0-2.05-.45-2.6-1.2"/></svg></span>
@@ -229,7 +234,7 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
     </div>
     <div class="field"><label>Pay Online URL (optional)</label><input id="bUrl" type="url" placeholder="https://billpay.example.com" autocomplete="off"></div>
     <div class="toggle-row">
-      <div><div class="toggle-label">Include in Paycheck Planner</div><div class="toggle-desc">Uncheck for bills paid from a different account</div></div>
+      <div><div class="toggle-label">Pay this from a paycheck</div><div class="toggle-desc">Uncheck for bills paid from a different account</div></div>
       <label class="toggle-switch"><input type="checkbox" id="bPlanner" checked><span class="toggle-track"></span></label>
     </div>
     <button class="btn-primary" id="billSaveBtn" onclick="saveBill()">Add Bill</button>
@@ -246,7 +251,7 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
     <div class="field"><label>Source Name</label><input id="iName" placeholder="e.g. Salary, Freelance"></div>
     <div class="field-row">
       <div class="field"><label>Amount ($)</label><input id="iAmount" type="number" step="0.01" placeholder="0.00"></div>
-      <div class="field"><label>Last Paid Date</label><input id="iLastPaid" type="date"></div>
+      <div class="field"><label>Any Payday Date</label><input id="iLastPaid" type="date"></div>
     </div>
     <div class="field"><label>Frequency</label>
       <select id="iFreq">
@@ -254,14 +259,16 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
         <option value="biweekly">Bi-Weekly</option>
         <option value="weekly">Weekly</option>
         <option value="yearly">Yearly</option>
+        <option value="once">One time (bonus, refund)</option>
       </select>
     </div>
+    <div class="field"><label>Last Payday, If It Ends (optional)</label><input id="iEnd" type="date"></div>
     <div class="toggle-row">
-      <div><div class="toggle-label">Include in Paycheck Planner</div><div class="toggle-desc">Uncheck for income not used for main bills</div></div>
+      <div><div class="toggle-label">Use this to pay bills</div><div class="toggle-desc">Turn off for income that doesn't cover household bills</div></div>
       <label class="toggle-switch"><input type="checkbox" id="iPlanner" checked><span class="toggle-track"></span></label>
     </div>
     <button class="btn-primary" id="incomeSaveBtn" onclick="saveIncome()">Add Income</button>
-    <button class="btn-danger hidden" id="incomeDelBtn" onclick="deleteIncome()">Delete This Income</button>
+    <button class="btn-danger hidden" id="incomeDelBtn" onclick="openRemoveIncome(editIncomeId)">Remove This Income</button>
   </div>
 </div>
 
@@ -379,6 +386,15 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
   </div>
 </div>
 
+<!-- ═══ Action sheet: bill options, payday options, remove income ═══ -->
+<div class="modal-overlay" id="actSheet" onclick="if(event.target===this)closeModal('actSheet')">
+  <div class="modal-sheet" style="padding-bottom:calc(24px + var(--safe-bottom))">
+    <div class="modal-handle"></div>
+    <div class="modal-title" id="actTitle"></div>
+    <div id="actBody"></div>
+  </div>
+</div>
+
 <!-- ═══ History modal ═══ -->
 <div class="modal-overlay" id="historyModal" onclick="if(event.target===this)closeModal('historyModal')">
   <div class="modal-sheet">
@@ -464,6 +480,6 @@ html,body{background:#0f0f14!important;color-scheme:dark;color:#f0f0f5;min-heigh
   </div>
 </div>
 <input type="file" id="importFile" accept=".json" style="display:none" onchange="importData(event)">
-<script src="app.js?v=54"></script>
+<script src="app.js?v=55"></script>
 </body>
 </html>
